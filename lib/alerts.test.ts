@@ -4,6 +4,9 @@ import {
   decideAlert,
   humanizeDuration,
   REMINDER_INTERVAL_MS,
+  geminiQuotaKind,
+  geminiQuotaFingerprint,
+  geminiQuotaMessage,
 } from './alerts.js';
 import { newRunSummary, recordError, type RunSummary } from './logging.js';
 
@@ -229,5 +232,69 @@ describe('humanizeDuration', () => {
 
   it('renders hours and minutes', () => {
     expect(humanizeDuration(3 * 3_600_000 + 20 * 60_000)).toBe('3h 20m');
+  });
+});
+
+// ---- Gemini quota alert (REA-1) -------------------------------------------
+
+function summaryWith(p: { errors?: { stage: string; message: string }[]; classifiedByGemini?: number }): RunSummary {
+  return run((s) => {
+    for (const e of p.errors ?? []) recordError(s, e);
+    s.classifiedByGemini = p.classifiedByGemini ?? 0;
+  });
+}
+
+describe('geminiQuotaKind', () => {
+  it('reads the real 2026-11-29 402 as credits', () => {
+    const msg = '{"error":{"code":402,"message":"Your prepayment credits are depleted. Please go to AI Studio at https://ai.studio/projects to manage your project and billing.","status":"RESOURCE_EXHAUSTED"}}';
+    expect(geminiQuotaKind(msg)).toBe('credits');
+  });
+  it('reads a 429 as rate_limit', () => {
+    expect(geminiQuotaKind('{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}')).toBe('rate_limit');
+  });
+  it('ignores other Gemini failures', () => {
+    expect(geminiQuotaKind('{"error":{"code":404,"message":"This model models/gemini-2.5-flash is no longer available.","status":"NOT_FOUND"}}')).toBeNull();
+    expect(geminiQuotaKind('fetch failed')).toBeNull();
+  });
+});
+
+describe('geminiQuotaFingerprint', () => {
+  const credits = '{"error":{"code":402,"message":"Your prepayment credits are depleted.","status":"RESOURCE_EXHAUSTED"}}';
+  it('flags a classify-stage 402', () => {
+    const s = summaryWith({ errors: [{ stage: 'classify', message: credits }] });
+    expect(geminiQuotaFingerprint(s)).toBe('gemini:credits');
+  });
+  it('credits outranks rate_limit in the same run', () => {
+    const s = summaryWith({ errors: [
+      { stage: 'classify', message: '{"error":{"code":429}}' },
+      { stage: 'classify', message: credits },
+    ] });
+    expect(geminiQuotaFingerprint(s)).toBe('gemini:credits');
+  });
+  it('ignores a 402-looking message from another stage', () => {
+    const s = summaryWith({ errors: [{ stage: 'imap', message: 'code 402' }] });
+    expect(geminiQuotaFingerprint(s)).toBeUndefined();
+  });
+  it('is null (recovered) only after a successful classify', () => {
+    expect(geminiQuotaFingerprint(summaryWith({ classifiedByGemini: 1 }))).toBeNull();
+  });
+  it('is undefined for a run with no Gemini calls, so an open alert is not cleared by a dedupe-only tick', () => {
+    expect(geminiQuotaFingerprint(summaryWith({}))).toBeUndefined();
+  });
+});
+
+describe('geminiQuotaMessage', () => {
+  it('says credits are depleted, for every brand, and how to recover', () => {
+    const text = geminiQuotaMessage({ fingerprint: 'gemini:credits', mailbox: 'ebikelocal:INBOX', failed: 1, action: 'post' });
+    expect(text).toContain('credits are depleted');
+    expect(text).toContain('every brand');
+    expect(text).toContain('ebikelocal:INBOX');
+    expect(text).toContain('retry:errors');
+    expect(text.length).toBeLessThan(2000);
+  });
+  it('adds the duration on a reminder', () => {
+    const text = geminiQuotaMessage({ fingerprint: 'gemini:rate_limit', mailbox: 'roi:INBOX', failed: 2, action: 'remind', since: '3h' });
+    expect(text).toContain('429');
+    expect(text).toContain('Still failing after 3h');
   });
 });

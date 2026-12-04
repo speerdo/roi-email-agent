@@ -14,7 +14,7 @@ import {
   type CardPoster,
 } from '../lib/poll/runner.js';
 import { readCursor, writeCursor, fetchMailboxStatus, canSkipPoll } from '../lib/poll/cursor.js';
-import { postCard } from '../lib/discord/rest.js';
+import { postCard, postPlainMessage } from '../lib/discord/rest.js';
 import { getBrand, tryGetBrand, syncKeyFor } from '../lib/brands/index.js';
 import { getBrandEnv } from '../lib/brands/env.js';
 import { toJSON, toDiscordLine } from '../lib/logging.js';
@@ -26,6 +26,9 @@ import {
   saveAlertState,
   clearAlertState,
   REMINDER_INTERVAL_MS,
+  GEMINI_QUOTA_ALERT_KEY,
+  geminiQuotaFingerprint,
+  geminiQuotaMessage,
 } from '../lib/alerts.js';
 import { getDiscordEnv } from '../types/env.js';
 
@@ -350,6 +353,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   // immediately, and recovery is announced. See lib/alerts.ts.
   // Alerts go to the channel of the brand they came from.
   await postAlert(summary, key, brandEnv.discordChannelId);
+  // Gemini billing/quota outages get their own account-wide alert that
+  // stays open until a classify call succeeds again (REA-1).
+  await postGeminiQuotaAlert(summary, key);
 
   // Remember where we got to so the next idle poll can skip Neon. Only when
   // the cursor is known to be durable (saved, or unchanged) and UIDVALIDITY
@@ -372,18 +378,133 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 /** Human-readable form of the alert quiet window, for the reminder text. */
 const SUPPRESSION_WINDOW_LABEL = humanizeDuration(REMINDER_INTERVAL_MS);
 
-/** Send a message to the Discord approval channel. Throws on config gaps
- *  so the caller's best-effort catch logs them. */
+/** Send a message to a Discord channel. Throws on config gaps AND on a
+ *  non-2xx response (postPlainMessage checks r.ok), so a rejected post is
+ *  never recorded as delivered. The old inline fetch ignored the status,
+ *  which let a 403/404 from Discord reset the quiet window silently. */
 async function postToDiscord(channelId: string, content: string): Promise<void> {
-  const { DISCORD_BOT_TOKEN } = getDiscordEnv();
-  await fetch(`https://discord.com/api/v10/channels/${channelId}/messages`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bot ${DISCORD_BOT_TOKEN}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({ content }),
+  await postPlainMessage(channelId, content);
+}
+
+/**
+ * Where account-wide alerts go: ALERT_DISCORD_CHANNEL_ID when set,
+ * otherwise the ROI approval channel (DISCORD_CHANNEL_ID), the one adam
+ * watches. Not the polling brand's channel, because a Gemini outage hits
+ * every brand and must not depend on which mailbox noticed it first.
+ */
+function accountAlertChannel(): string {
+  return process.env.ALERT_DISCORD_CHANNEL_ID || getDiscordEnv().DISCORD_CHANNEL_ID;
+}
+
+/**
+ * Gemini quota/billing alert (REA-1). Same post / suppress / remind /
+ * recover cycle as postAlert, under one shared key, with one difference:
+ * a run with no Gemini calls says nothing about Gemini, so it neither
+ * posts nor recovers. Recovery needs a successful classify.
+ */
+async function postGeminiQuotaAlert(
+  summary: ReturnType<typeof newRunSummary>,
+  mailbox: string,
+): Promise<void> {
+  const fingerprint = geminiQuotaFingerprint(summary);
+  if (fingerprint === undefined) return;
+
+  let prior: AlertStateRow | null = null;
+  let stateAvailable = true;
+  try {
+    prior = await loadAlertState(GEMINI_QUOTA_ALERT_KEY);
+  } catch (err) {
+    stateAvailable = false;
+    console.warn('[poll] gemini alert state unavailable, posting unsuppressed:', (err as Error).message);
+  }
+
+  const now = new Date();
+  const decision = stateAvailable
+    ? decideAlert({ fingerprint, prior, now })
+    : fingerprint === null
+      ? ({ action: 'none' } as const)
+      : ({ action: 'post', occurrences: 1 } as const);
+
+  if (decision.action === 'none') return;
+
+  if (fingerprint !== null) {
+    console.error(`[poll] gemini quota condition ${fingerprint} (${decision.action}) on ${mailbox}`);
+  }
+
+  if (decision.action === 'suppress') {
+    if (stateAvailable && fingerprint) {
+      try {
+        await saveAlertState(GEMINI_QUOTA_ALERT_KEY, {
+          fingerprint,
+          occurrences: decision.occurrences,
+          firstSeenAt: prior?.firstSeenAt ?? now,
+          now,
+          postedNow: false,
+        });
+      } catch (err) {
+        console.warn('[poll] gemini alert state save failed:', (err as Error).message);
+      }
+    }
+    return;
+  }
+
+  let channelId: string;
+  try {
+    channelId = accountAlertChannel();
+  } catch (err) {
+    console.warn('[poll] gemini alert has no channel:', (err as Error).message);
+    return;
+  }
+
+  if (decision.action === 'recovered') {
+    const since = humanizeDuration(now.getTime() - decision.firstSeenAt.getTime());
+    try {
+      await postToDiscord(
+        channelId,
+        `✅ **Gemini is classifying again** (seen on ${mailbox}) after ${since}. Run \`npm run retry:errors\` then \`npm run backfill:cards\` for mail that failed during the outage.`,
+      );
+    } catch (err) {
+      console.warn('[poll] gemini recovery Discord post failed:', (err as Error).message);
+      return; // keep the state so the next clean run retries the announcement
+    }
+    try {
+      await clearAlertState(GEMINI_QUOTA_ALERT_KEY);
+    } catch (err) {
+      console.warn('[poll] gemini alert state clear failed:', (err as Error).message);
+    }
+    return;
+  }
+
+  if (fingerprint === null) return; // unreachable: post/remind imply a fingerprint
+  const failed = summary.errors.filter((e) => e.stage === 'classify').length;
+  const content = geminiQuotaMessage({
+    fingerprint,
+    mailbox,
+    failed,
+    action: decision.action,
+    since: decision.action === 'remind'
+      ? humanizeDuration(now.getTime() - decision.firstSeenAt.getTime())
+      : undefined,
   });
+  try {
+    await postToDiscord(channelId, content);
+  } catch (err) {
+    console.warn('[poll] gemini alert Discord post failed:', (err as Error).message);
+    return;
+  }
+  if (stateAvailable) {
+    try {
+      await saveAlertState(GEMINI_QUOTA_ALERT_KEY, {
+        fingerprint,
+        occurrences: decision.occurrences,
+        firstSeenAt: decision.action === 'remind' ? decision.firstSeenAt : now,
+        now,
+        postedNow: true,
+      });
+    } catch (err) {
+      console.warn('[poll] gemini alert state save failed:', (err as Error).message);
+    }
+  }
 }
 
 /**
