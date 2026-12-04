@@ -183,7 +183,7 @@ export async function processMessage(
 ): Promise<ProcessMessageResult> {
   summary.processed += 1;
 
-  const messageId = msg.messageId?.trim() || `no-message-id:${msg.uid}`;
+  const messageId = msg.messageId?.trim() || fallbackMessageId(brand, msg.uid);
   const snippet = cleanBody(msg.textSnippet);
 
   // 1. Dedupe by message_id.
@@ -233,6 +233,7 @@ export async function processMessage(
       skipReason: null,
       errorDetail: `parse failed: ${msg.parseError}`,
       receivedAt: msg.receivedAt,
+      brand,
     });
     recordError(summary, {
       uid: msg.uid,
@@ -361,10 +362,13 @@ export async function processMessage(
       inReplyTo: msg.inReplyTo,
       emailReferences: msg.references,
       receivedAt: msg.receivedAt,
+      brand,
     });
     bumpStatus(summary, 'error');
     return { status: 'error', uid: msg.uid };
   }
+
+  summary.classifiedByGemini += 1;
 
   // 4. Insert the row as pending, then apply routing.
   //
@@ -635,9 +639,12 @@ interface InsertRowInput {
   locationHint?: unknown;
   resolvedCityUrl?: string | null;
   routingLabel?: string | null;
-  /** Owning brand. Optional at the type level so error-path callers can
-   *  omit it; inserts without it land as 'roi' (the column default). */
-  brand?: BrandProfile;
+  /** Owning brand. REQUIRED on every path, error rows included: a row
+   *  saved under the wrong brand is retried (scripts/retry-errors.ts) and
+   *  approved with the wrong prompt, mailbox and signature. On 2026-11-29
+   *  an eBikeLocal classify-error row landed as 'roi' because the error
+   *  paths omitted this and fell back to the column default. */
+  brand: BrandProfile;
 }
 
 /**
@@ -651,7 +658,7 @@ async function insertRow(input: InsertRowInput): Promise<string | null> {
       .insert(emailQueue)
       .values({
         messageId: input.messageId,
-        brand: input.brand?.id ?? 'roi',
+        brand: input.brand.id,
         imapUid: input.imapUid,
         fromAddr: input.fromAddr,
         fromName: input.fromName,
@@ -680,6 +687,16 @@ async function insertRow(input: InsertRowInput): Promise<string | null> {
     console.error(`[poll] insertRow failed for uid=${input.imapUid}:`, (err as Error).message);
     return null;
   }
+}
+
+/**
+ * Synthetic message_id for mail with no Message-ID header. message_id is
+ * UNIQUE across all brands, and IMAP UIDs are per-mailbox, so the same UID
+ * in two brands' mailboxes must not collide. ROI keeps the original
+ * `no-message-id:<uid>` form so dedupe still matches its existing rows.
+ */
+export function fallbackMessageId(brand: BrandProfile, uid: number): string {
+  return brand.id === DEFAULT_BRAND.id ? `no-message-id:${uid}` : `no-message-id:${brand.id}:${uid}`;
 }
 
 // ---- Batch runner ---------------------------------------------------------
@@ -736,7 +753,7 @@ export async function runBatch(
       });
       try {
         await insertRow({
-          messageId: `no-message-id:${msg.uid}`,
+          messageId: fallbackMessageId(brand, msg.uid),
           imapUid: msg.uid,
           fromAddr: msg.fromAddr ?? '(unknown)',
           fromName: msg.fromName,
@@ -752,6 +769,7 @@ export async function runBatch(
           inReplyTo: msg.inReplyTo,
           emailReferences: msg.references,
           receivedAt: msg.receivedAt,
+          brand,
         });
         bumpStatus(summary, 'error');
         // 'inserted', not 'error': the row landed, so the cursor may move

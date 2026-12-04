@@ -19,6 +19,7 @@ import { emailQueue } from '../db/schema.js';
 import { classifyAndDraft } from '../lib/gemini/index.js';
 import { resolveCityPage } from '../lib/site/resolveCityPage.js';
 import { renderRecyclingHelp } from '../lib/mail/templates/recyclingHelp.js';
+import { getBrand } from '../lib/brands/index.js';
 
 async function main() {
   const db = getDb();
@@ -26,6 +27,7 @@ async function main() {
   const rows = await db
     .select({
       id: emailQueue.id,
+      brand: emailQueue.brand,
       fromAddr: emailQueue.fromAddr,
       fromName: emailQueue.fromName,
       subject: emailQueue.subject,
@@ -48,11 +50,14 @@ async function main() {
   let stillFailing = 0;
   for (const r of rows) {
     try {
+      // Classify with the row's OWN brand prompt (REA-1). Without this every
+      // retry used the ROI prompt, so a DowntownDry or eBikeLocal message
+      // came back with an ROI category and draft.
       const classify = await classifyAndDraft({
         from: r.fromAddr,
         subject: r.subject ?? '',
         snippet: r.bodySnippet ?? '',
-      });
+      }, getBrand(r.brand));
 
       // recycling_help override — mirrors the runner's logic.
       let draftReply = classify.draft_reply || null;
@@ -86,7 +91,7 @@ async function main() {
         })
         .where(eq(emailQueue.id, r.id));
 
-      console.log(`  recovered: ${r.id} -> ${classify.category}`);
+      console.log(`  recovered: ${r.id} [${r.brand}] -> ${classify.category}`);
       recovered++;
     } catch (err) {
       const e = err as Error;
