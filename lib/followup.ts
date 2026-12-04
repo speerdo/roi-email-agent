@@ -93,15 +93,43 @@ export function needsListingFollowup(params: { category: string | null; sentText
 /** Discord's hard cap on message content. */
 export const DISCORD_CONTENT_MAX = 2000;
 
-/** Quote a block for Discord ("> " per line), collapsing blank-line runs. */
-function quote(text: string): string {
-  return text
+// ---- Rendering untrusted text in Discord ---------------------------------
+//
+// Everything below the header comes from inbound mail, or from Gemini output
+// derived from it. Mentions are already disabled on the post
+// (allowed_mentions) and link previews suppressed (SUPPRESS_EMBEDS), but
+// Markdown would still render: a sender could plant a masked link
+// "[Approve](https://evil)", a "# heading", or break a header line with a
+// newline in their display name. Header fields are flattened to one line
+// with Markdown escaped; the email body goes in a code block, where nothing
+// renders.
+
+/** Longest single header field (name, subject, business, one change). */
+const FIELD_MAX = 160;
+/** Most change bullets shown; the email quote below has the rest. */
+const CHANGES_MAX = 8;
+
+/** One line, Markdown-inert, length-capped. */
+export function inlineSafe(text: string, max = FIELD_MAX): string {
+  const flat = text.replace(/[\r\n\t]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
+  const capped = flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+  return capped.replace(/([\\`*_~|[\]<>#:])/g, '\\$1');
+}
+
+/** The inbound email as a code block. Backticks become a look-alike so the
+ *  sender cannot close the fence early. Blank-line runs collapse. */
+function codeQuote(text: string, maxLen: number): string {
+  const open = '```text\n';
+  const close = '\n```';
+  const clean = text
     .replace(/\r/g, '')
+    .replace(/`/g, 'ˋ')
     .replace(/\n{3,}/g, '\n\n')
-    .trim()
-    .split('\n')
-    .map((l) => `> ${l}`)
-    .join('\n');
+    .trim() || '(empty body)';
+  const room = maxLen - open.length - close.length;
+  if (room < 20) return '(email too long to quote here; see the approval card)';
+  const body = clean.length > room ? `${clean.slice(0, room - 1)}…` : clean;
+  return `${open}${body}${close}`;
 }
 
 /**
@@ -120,29 +148,26 @@ export function buildFollowupMessage(params: {
   promise: string | null;
   inbound: string;
 }): string {
-  const who = params.fromName ? `${params.fromName} <${params.fromAddr}>` : params.fromAddr;
+  const addr = inlineSafe(params.fromAddr);
+  const who = params.fromName?.trim() ? `${inlineSafe(params.fromName)} \\<${addr}\\>` : addr;
   const lines: string[] = [
-    `📝 **Listing follow-up** ${params.brand.cardPrefix} — the reply below went out and promises a listing change. Make it, then react ✅ here.`,
-    `**Business:** ${params.business ?? '(not named, see email)'}`,
+    `📝 **Listing follow-up** ${params.brand.cardPrefix} — a reply promising a listing change was just sent (see the approval card). Make the change, then react ✅ here.`,
+    `**Business:** ${params.business ? inlineSafe(params.business) : '(not named, see email)'}`,
   ];
-  if (params.changes.length > 0) {
-    lines.push('**Requested changes:**', ...params.changes.map((c) => `• ${c}`));
+  const changes = params.changes.map((c) => inlineSafe(c)).filter(Boolean);
+  if (changes.length > 0) {
+    lines.push('**Requested changes:**', ...changes.slice(0, CHANGES_MAX).map((c) => `• ${c}`));
+    if (changes.length > CHANGES_MAX) lines.push(`• …and ${changes.length - CHANGES_MAX} more, see the email`);
   } else {
     lines.push('**Requested changes:** see the email below');
   }
   lines.push(
-    `**From:** ${who} · **Subject:** ${params.subject ?? '(no subject)'} · **Category:** ${params.category ?? 'n/a'}`,
+    `**From:** ${who} · **Subject:** ${params.subject ? inlineSafe(params.subject) : '(no subject)'} · **Category:** ${inlineSafe(params.category ?? 'n/a')}`,
   );
-  if (params.promise) lines.push(`**We told them:** "${params.promise}"`);
+  if (params.promise) lines.push(`**We told them:** "${inlineSafe(params.promise, 300)}"`);
   lines.push('**Their email:**');
 
   const head = lines.join('\n');
-  const budget = DISCORD_CONTENT_MAX - head.length - 2; // newline + slack
-  const fullQuote = quote(params.inbound || '(empty body)');
-  let body = fullQuote;
-  if (body.length > budget) {
-    body = budget > 20 ? `${fullQuote.slice(0, budget - 1)}…` : '> …';
-  }
-  const out = `${head}\n${body}`;
+  const out = `${head}\n${codeQuote(params.inbound, DISCORD_CONTENT_MAX - head.length - 1)}`;
   return out.length > DISCORD_CONTENT_MAX ? `${out.slice(0, DISCORD_CONTENT_MAX - 1)}…` : out;
 }

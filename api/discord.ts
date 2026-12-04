@@ -28,12 +28,14 @@ import {
   buildResolvedCardPayload,
   cardTitle,
   postReplyMessage,
+  DiscordHttpError,
   type CardRow,
 } from '../lib/discord/rest.js';
 import { getBrand, type BrandProfile } from '../lib/brands/index.js';
 import { getBrandEnv } from '../lib/brands/env.js';
 import { needsListingFollowup, buildFollowupMessage } from '../lib/followup.js';
 import { extractListingRequest } from '../lib/gemini/index.js';
+import { runSendFlow } from '../lib/discord/sendFlow.js';
 import { getDiscordEnv } from '../types/env.js';
 
 // Disable body parsing — we need the raw body for Ed25519 verification.
@@ -241,7 +243,7 @@ async function handleApprove(i: AnyInteraction, queueId: string, res: VercelResp
   waitUntil(doApproveWork(queueId, i));
 }
 
-async function doApproveWork(queueId: string, i: AnyInteraction): Promise<void> {
+export async function doApproveWork(queueId: string, i: AnyInteraction): Promise<void> {
   const db = getDb();
 
   // Idempotency claim (SPEC §3.4): a double-tap on Approve (or a Discord
@@ -324,47 +326,50 @@ async function doApproveWork(queueId: string, i: AnyInteraction): Promise<void> 
       return;
     }
 
-    const send = await sendReply({
-      to: recipient.to,
-      subject: row.subject ?? '(no subject)',
-      text: row.draftReply,
-      inboundMessageId: row.messageId,
-      inboundReferences: row.emailReferences ?? undefined,
-      brand,
+    const draftReply = row.draftReply;
+    await runSendFlow({
+      label: `approve ${queueId}`,
+      send: async () => {
+        await sendReply({
+          to: recipient.to,
+          subject: row.subject ?? '(no subject)',
+          text: draftReply,
+          inboundMessageId: row.messageId,
+          inboundReferences: row.emailReferences ?? undefined,
+          brand,
+        });
+      },
+      // Mark the inbound read (real email marked read ONLY here, per plan),
+      // in the OWNING brand's mailbox.
+      markSeen: async () => {
+        if (row.imapUid !== null) {
+          await withImap(
+            (client) => markSeen(client, 'INBOX', row.imapUid as number),
+            imapAuthFor(brandEnv),
+          );
+        }
+      },
+      markSent: async () => {
+        await db
+          .update(emailQueue)
+          .set({
+            status: 'sent',
+            discordMessageId: i.message?.id ?? row.discordMessageId,
+            updatedAt: new Date(),
+          })
+          .where(eq(emailQueue.id, queueId));
+      },
+      followup: () => postListingFollowup({ row, sentText: draftReply, brand, channelId, cardMessageId: i.message?.id }),
+      // Edit the card to show "Sent" + strip buttons.
+      editSentCard: () => editCard(channelId, i.message?.id ?? '', buildResolvedCardPayload(cardRow, 'sent', brand.cardPrefix)),
     });
-
-    // Mark the inbound read (real email marked read ONLY here, per plan),
-    // in the OWNING brand's mailbox.
-    if (row.imapUid !== null) {
-      await withImap(
-        (client) => markSeen(client, 'INBOX', row.imapUid as number),
-        imapAuthFor(brandEnv),
-      );
-    }
-
-    // Update DB row.
-    await db
-      .update(emailQueue)
-      .set({
-        status: 'sent',
-        discordMessageId: i.message?.id ?? row.discordMessageId,
-        updatedAt: new Date(),
-      })
-      .where(eq(emailQueue.id, queueId));
-
-    // The mail is sent and recorded: post the listing follow-up before the
-    // card edit, so a card-edit failure can't swallow it.
-    await postListingFollowup({ row, sentText: row.draftReply, brand, channelId, cardMessageId: i.message?.id });
-
-    // Edit the card to show "Sent" + strip buttons.
-    await editCard(channelId, i.message?.id ?? '', buildResolvedCardPayload(cardRow, 'sent', brand.cardPrefix));
     console.log(`[discord] approve sent for ${queueId} (msg ${i.message?.id})`);
-    void send;
   } catch (err) {
     const e = err as Error;
     console.error(`[discord] approve failed for ${queueId}:`, e.message);
-    // Revert 'sending' -> 'error' so the row stays retryable and the
-    // buttons can remain (matching today's "keep the buttons" behaviour).
+    // Only pre-send failures reach here (runSendFlow guards every step after
+    // the SMTP send), so nothing went out: revert 'sending' -> 'error' so the
+    // row stays retryable and the buttons can remain.
     await db
       .update(emailQueue)
       .set({
@@ -514,7 +519,7 @@ async function handleEditSubmit(i: AnyInteraction, queueId: string, res: VercelR
   waitUntil(doEditSubmitWork(queueId, i));
 }
 
-async function doEditSubmitWork(queueId: string, i: AnyInteraction): Promise<void> {
+export async function doEditSubmitWork(queueId: string, i: AnyInteraction): Promise<void> {
   const db = getDb();
 
   // Idempotency claim (SPEC §3.4) — same pattern as doApproveWork: a
@@ -610,42 +615,47 @@ async function doEditSubmitWork(queueId: string, i: AnyInteraction): Promise<voi
       return;
     }
 
-    const send = await sendReply({
-      to: recipient.to,
-      subject: row.subject ?? '(no subject)',
-      text: draft,
-      inboundMessageId: row.messageId,
-      inboundReferences: row.emailReferences ?? undefined,
-      brand,
+    await runSendFlow({
+      label: `edit_submit ${queueId}`,
+      send: async () => {
+        await sendReply({
+          to: recipient.to,
+          subject: row.subject ?? '(no subject)',
+          text: draft,
+          inboundMessageId: row.messageId,
+          inboundReferences: row.emailReferences ?? undefined,
+          brand,
+        });
+      },
+      markSeen: async () => {
+        if (row.imapUid !== null) {
+          await withImap(
+            (client) => markSeen(client, 'INBOX', row.imapUid as number),
+            imapAuthFor(brandEnv),
+          );
+        }
+      },
+      markSent: async () => {
+        await db
+          .update(emailQueue)
+          .set({
+            status: 'sent',
+            discordMessageId: i.message?.id ?? row.discordMessageId,
+            updatedAt: new Date(),
+          })
+          .where(eq(emailQueue.id, queueId));
+      },
+      followup: () => postListingFollowup({ row, sentText: draft, brand, channelId, cardMessageId: i.message?.id }),
+      // Edit the original card (the one the Edit button was on, NOT a new
+      // message). For modal submits, `i.message` is the original card.
+      editSentCard: () => editCard(channelId, i.message?.id ?? '', buildResolvedCardPayload(cardRow, 'sent_edited', brand.cardPrefix)),
     });
-
-    if (row.imapUid !== null) {
-      await withImap(
-        (client) => markSeen(client, 'INBOX', row.imapUid as number),
-        imapAuthFor(brandEnv),
-      );
-    }
-
-    await db
-      .update(emailQueue)
-      .set({
-        status: 'sent',
-        discordMessageId: i.message?.id ?? row.discordMessageId,
-        updatedAt: new Date(),
-      })
-      .where(eq(emailQueue.id, queueId));
-
-    await postListingFollowup({ row, sentText: draft, brand, channelId, cardMessageId: i.message?.id });
-
-    // Edit the original card (the one the Edit button was on, NOT a new
-    // message). For modal submits, `i.message` is the original card.
-    await editCard(channelId, i.message?.id ?? '', buildResolvedCardPayload(cardRow, 'sent_edited', brand.cardPrefix));
     console.log(`[discord] edit_submit sent for ${queueId} (msg ${i.message?.id})`);
-    void send;
   } catch (err) {
     const e = err as Error;
     console.error(`[discord] edit_submit send failed for ${queueId}:`, e.message);
-    // Revert 'sending' -> 'error' so the row stays retryable.
+    // Only pre-send failures reach here (runSendFlow guards every step after
+    // the SMTP send): revert 'sending' -> 'error' so the row stays retryable.
     await db
       .update(emailQueue)
       .set({
@@ -654,13 +664,17 @@ async function doEditSubmitWork(queueId: string, i: AnyInteraction): Promise<voi
         updatedAt: new Date(),
       })
       .where(eq(emailQueue.id, queueId));
-    await editCard(channelId, i.message?.id ?? '', {
-      embeds: [{
-        title: cardTitle(row.subject, brand.cardPrefix),
-        description: '⚠️ Send failed (edited) — see logs.',
-        color: 0xb91c1c,
-      }],
-    });
+    try {
+      await editCard(channelId, i.message?.id ?? '', {
+        embeds: [{
+          title: cardTitle(row.subject, brand.cardPrefix),
+          description: '⚠️ Send failed (edited) — see logs.',
+          color: 0xb91c1c,
+        }],
+      });
+    } catch (editErr) {
+      console.error('[discord] editCard after edit_submit failure also failed:', (editErr as Error).message);
+    }
   }
 }
 
@@ -689,7 +703,7 @@ async function postListingFollowup(params: {
     let changes: string[] = [];
     try {
       ({ business, changes } = await extractListingRequest({
-        from: row.fromAddr,
+        from: row.replyTo ?? row.fromAddr,
         subject: row.subject ?? '',
         snippet: row.bodySnippet ?? '',
       }));
@@ -709,16 +723,21 @@ async function postListingFollowup(params: {
       promise: decision.promise,
       inbound: row.bodySnippet ?? '',
     });
-    const override = process.env.FOLLOWUP_DISCORD_CHANNEL_ID;
+    const override = process.env.FOLLOWUP_DISCORD_CHANNEL_ID?.trim();
     if (override) {
       await postReplyMessage(override, content);
+    } else if (!cardMessageId) {
+      await postReplyMessage(channelId, content);
     } else {
       try {
         await postReplyMessage(channelId, content, cardMessageId);
       } catch (err) {
-        // A reply needs Read Message History in the channel; if the bot
-        // lacks it, post the follow-up as a plain message instead.
-        console.warn(`[discord] follow-up reply failed for ${row.id}, posting plain:`, (err as Error).message);
+        // A reply needs Read Message History in the channel; a 400/403 is a
+        // definite rejection (nothing was posted), so retry as a plain
+        // message. Anything else (5xx, timeout) is ambiguous: Discord may
+        // already have posted it, and a retry could post it twice.
+        if (!(err instanceof DiscordHttpError) || (err.status !== 400 && err.status !== 403)) throw err;
+        console.warn(`[discord] follow-up reply rejected for ${row.id} (${err.status}), posting plain:`, err.message);
         await postReplyMessage(channelId, content);
       }
     }

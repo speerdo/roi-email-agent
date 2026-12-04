@@ -3,6 +3,7 @@ import {
   findListingPromise,
   needsListingFollowup,
   buildFollowupMessage,
+  inlineSafe,
   DISCORD_CONTENT_MAX,
 } from './followup.js';
 
@@ -66,15 +67,16 @@ describe('buildFollowupMessage', () => {
     promise: ELEVATED.split('. ')[1] ?? null,
     inbound: 'Please apply these corrections:\n- Remove brand: Rad Power Bikes\n- Hours: Tue-Fri 12-5',
   };
-  it('carries the business, the changes, the promise and a quote of the email', () => {
+  it('carries the business, the changes, the promise and the email in a code block', () => {
     const text = buildFollowupMessage(base);
     expect(text).toContain('[EBL]');
     expect(text).toContain('**Business:** Elevated E-Bikes Arvada');
-    expect(text).toContain('• Remove brand: Rad Power Bikes');
+    expect(text).toContain('• Remove brand\\: Rad Power Bikes');
     expect(text).toContain('**We told them:**');
-    expect(text).toContain('> Please apply these corrections:');
-    expect(text).toContain('> - Remove brand: Rad Power Bikes');
+    expect(text).toContain('```text\nPlease apply these corrections:\n- Remove brand: Rad Power Bikes\n- Hours: Tue-Fri 12-5\n```');
     expect(text).toContain('react ✅');
+    expect(text).toContain('see the approval card');
+    expect(text).not.toContain('reply below');
   });
   it('falls back cleanly when extraction returned nothing', () => {
     const text = buildFollowupMessage({ ...base, business: null, changes: [], promise: null });
@@ -82,10 +84,50 @@ describe('buildFollowupMessage', () => {
     expect(text).toContain('see the email below');
     expect(text).not.toContain('We told them');
   });
-  it('stays inside Discord\'s 2000-char cap, trimming the quote not the header', () => {
+  it('stays inside Discord\'s 2000-char cap, trimming the quote not the header, and keeps the fence closed', () => {
     const text = buildFollowupMessage({ ...base, inbound: 'x'.repeat(5000) });
     expect(text.length).toBeLessThanOrEqual(DISCORD_CONTENT_MAX);
-    expect(text).toContain('• Hours: Tue-Fri 12-5, Sat 10-5');
-    expect(text.endsWith('…')).toBe(true);
+    expect(text).toContain('• Hours\\: Tue-Fri 12-5, Sat 10-5');
+    expect(text.endsWith('…\n```')).toBe(true);
+  });
+  it('stays inside the cap with many long changes', () => {
+    const text = buildFollowupMessage({ ...base, changes: Array.from({ length: 12 }, (_, n) => `change ${n} ${'y'.repeat(400)}`), inbound: 'z'.repeat(3000) });
+    expect(text.length).toBeLessThanOrEqual(DISCORD_CONTENT_MAX);
+    expect(text).toContain('…and 4 more');
+  });
+});
+
+describe('untrusted text is inert in Discord (REA-1 review)', () => {
+  it('collapses newlines in header fields so a sender cannot forge lines', () => {
+    const text = buildFollowupMessage({
+      brand: { cardPrefix: '[ROI]' },
+      category: 'claim',
+      fromName: 'Eve\n**Business:** Fake Co',
+      fromAddr: 'eve@example.com',
+      subject: 'Hi\n# APPROVED',
+      business: 'Real Co\nextra',
+      changes: ['one\ntwo'],
+      promise: null,
+      inbound: 'body',
+    });
+    const lines = text.split('\n');
+    expect(lines.filter((l) => l.startsWith('**Business:**'))).toHaveLength(1);
+    expect(lines.some((l) => l.startsWith('# '))).toBe(false);
+    expect(text).toContain('• one two');
+  });
+  it('escapes masked links, headings and mentions in header fields', () => {
+    expect(inlineSafe('[Approve](https://evil.example)')).toBe('\\[Approve\\](https\\://evil.example)');
+    expect(inlineSafe('# big')).toBe('\\# big');
+    expect(inlineSafe('<@123> **bold**')).toBe('\\<@123\\> \\*\\*bold\\*\\*');
+  });
+  it('keeps a sender from closing the code fence early', () => {
+    const text = buildFollowupMessage({
+      brand: { cardPrefix: '[ROI]' }, category: 'claim', fromName: null, fromAddr: 'a@b.c', subject: null,
+      business: null, changes: [], promise: null,
+      inbound: 'hello\n```\n# [click](https://evil.example)\n```',
+    });
+    const fences = text.match(/```/g) ?? [];
+    expect(fences).toHaveLength(2); // only ours: open + close
+    expect(text.endsWith('```')).toBe(true);
   });
 });

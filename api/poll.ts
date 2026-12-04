@@ -393,7 +393,7 @@ async function postToDiscord(channelId: string, content: string): Promise<void> 
  * every brand and must not depend on which mailbox noticed it first.
  */
 function accountAlertChannel(): string {
-  return process.env.ALERT_DISCORD_CHANNEL_ID || getDiscordEnv().DISCORD_CHANNEL_ID;
+  return process.env.ALERT_DISCORD_CHANNEL_ID?.trim() || getDiscordEnv().DISCORD_CHANNEL_ID;
 }
 
 /**

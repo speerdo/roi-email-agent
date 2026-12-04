@@ -11,7 +11,7 @@ listing is done by a person, later, not by you. Do not write "right away",
 "immediately", "shortly", "today", "now" or "already" about it, and never say a
 change has been made. Say the details will be reviewed and the listing updated,
 e.g. "Thanks, we will review this and update the listing." Do not promise a
-specific turnaround unless a fact below states one.`;
+specific turnaround unless a fact in this prompt states one.`;
 
 /** Cold-pitch patterns that look like support requests. The "Screenshot
  *  Inside" / "May I send the error report?" bait got a "please send it

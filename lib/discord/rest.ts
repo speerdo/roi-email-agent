@@ -262,14 +262,33 @@ export async function postPlainMessage(channelId: string, content: string): Prom
   }
 }
 
+/** A non-2xx Discord response, with the status kept so callers can tell a
+ *  definite rejection (4xx: nothing was posted) from an ambiguous failure
+ *  (5xx: Discord may have posted it anyway). A network error or timeout
+ *  throws a plain Error, which is ambiguous too. */
+export class DiscordHttpError extends Error {
+  constructor(public readonly status: number, message: string) {
+    super(message);
+    this.name = 'DiscordHttpError';
+  }
+}
+
+/** Discord message flag SUPPRESS_EMBEDS: no link previews. */
+export const SUPPRESS_EMBEDS = 1 << 2;
+
 /**
- * POST a plain message, optionally as a reply to an existing message (the
- * approval card) so it threads visually under it. Mentions are disabled:
- * the follow-up quotes inbound mail, which must never ping anyone.
+ * POST a message carrying untrusted text, optionally as a reply to an
+ * existing message (the approval card) so it threads visually under it.
+ * Mentions are disabled and link previews suppressed: the follow-up quotes
+ * inbound mail, which must never ping anyone or unfurl a sender's URL.
  * `fail_if_not_exists: false` posts a normal message if the card is gone.
  */
 export async function postReplyMessage(channelId: string, content: string, replyToMessageId?: string): Promise<void> {
-  const body: Record<string, unknown> = { content, allowed_mentions: { parse: [] } };
+  const body: Record<string, unknown> = {
+    content,
+    allowed_mentions: { parse: [] },
+    flags: SUPPRESS_EMBEDS,
+  };
   if (replyToMessageId) {
     body.message_reference = { message_id: replyToMessageId, fail_if_not_exists: false };
   }
@@ -280,7 +299,7 @@ export async function postReplyMessage(channelId: string, content: string, reply
   });
   if (!r.ok) {
     const text = await r.text();
-    throw new Error(`discord postReplyMessage failed: ${r.status} ${text.slice(0, 300)}`);
+    throw new DiscordHttpError(r.status, `discord postReplyMessage failed: ${r.status} ${text.slice(0, 300)}`);
   }
 }
 
