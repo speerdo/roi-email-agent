@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { parseClassifyResult } from './index.js';
+import { parseClassifyResult, parseListingRequest } from './index.js';
 
 describe('parseClassifyResult', () => {
   it('parses a well-formed listing_request with all classic fields', () => {
@@ -156,5 +156,15 @@ describe('parseClassifyResult', () => {
       }),
     );
     expect(r.items).toEqual(['TVs', 'computers']);
+  });
+});
+describe('parseListingRequest (REA-1)', () => {
+  it('parses business and changes', () => {
+    expect(parseListingRequest('{"business":"Stark Electronics","changes":["Remove TVs from accepted items"]}'))
+      .toEqual({ business: 'Stark Electronics', changes: ['Remove TVs from accepted items'] });
+  });
+  it('tolerates fences, nulls and junk', () => {
+    expect(parseListingRequest('```json\n{"business":null,"changes":"nope"}\n```')).toEqual({ business: null, changes: [] });
+    expect(parseListingRequest('not json')).toEqual({ business: null, changes: [] });
   });
 });

@@ -327,3 +327,61 @@ export async function draftOnly(msg: ClassifyInput, _category: GeminiCategory): 
   const result = await classifyAndDraft(msg);
   return result.draft_reply;
 }
+// ---- Listing follow-up extraction (REA-1) ---------------------------------
+
+/** What a listing-change email asks us to do, for the follow-up post. */
+export interface ListingRequest {
+  /** Business (shop / venue / recycler) the request is about, or null. */
+  business: string | null;
+  /** Each concrete change requested, short imperative phrases. */
+  changes: string[];
+}
+
+const LISTING_EXTRACT_PROMPT = `You read one inbound email sent to a local business directory.
+It asks for a directory listing to be added, corrected, updated or claimed.
+Extract, without inventing anything:
+- "business": the name of the business the listing is for (shop, venue,
+  recycler), as written in the email, or null if it is not named.
+- "changes": each concrete change the sender wants made, as a short phrase
+  ("Update Saturday hours to 10am-4pm", "Add brands: Aventon, Lectric",
+  "Mark as permanently closed", "Add new shop at 12 Main St, Austin TX").
+  Copy specific values (hours, phone, address, URLs, brand names) exactly.
+  A report that facts are wrong is a change too: "X doesn't take TVs" means
+  "Remove TVs from accepted items"; "they closed" means "Mark as closed".
+  Empty array only if no concrete change is stated or implied.
+Return ONLY JSON: {"business": "string or null", "changes": ["..."]}`;
+
+/** Defensive parse of the extraction JSON. Never throws. */
+export function parseListingRequest(text: string): ListingRequest {
+  try {
+    const cleaned = text.trim().replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '');
+    const obj = JSON.parse(cleaned) as Record<string, unknown>;
+    const business =
+      typeof obj.business === 'string' && obj.business.trim().length > 0 ? obj.business.trim() : null;
+    const changes = (parseStringArray(obj.changes) ?? []).slice(0, 12);
+    return { business, changes };
+  } catch {
+    return { business: null, changes: [] };
+  }
+}
+
+/**
+ * Pull the business name and requested changes out of a listing-change
+ * email so the follow-up post says what to do without opening the mail.
+ * Uses GEMINI_CLASSIFY_MODEL (cheap, short output). Throws on API errors;
+ * the caller treats extraction as optional and posts the follow-up anyway.
+ */
+export async function extractListingRequest(msg: ClassifyInput): Promise<ListingRequest> {
+  const env = getEnv();
+  const response = await getClient().models.generateContent({
+    model: env.GEMINI_CLASSIFY_MODEL,
+    contents: buildUserContent(msg),
+    config: {
+      systemInstruction: LISTING_EXTRACT_PROMPT,
+      responseMimeType: 'application/json' as const,
+      temperature: 0,
+    },
+  });
+  const text = typeof response.text === 'string' ? response.text : '';
+  return parseListingRequest(text);
+}

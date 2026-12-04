@@ -7,6 +7,7 @@
 // registry through poll/discord/smtp.
 
 import type { BrandProfile } from './types.js';
+import { HUMAN_WORK_RULE, COLD_PITCH_SPAM_RULE } from './shared.js';
 
 export const DOWNTOWNDRY_BRAND: BrandProfile = {
   id: 'downtowndry',
@@ -69,6 +70,10 @@ Facts you may state:
   false.
 - Newsletters, notifications, and anything ambiguous with no reply needed ->
   "other", should_reply false.
+
+${COLD_PITCH_SPAM_RULE}
+
+${HUMAN_WORK_RULE}
 
 IMPORTANT: an unsolicited cold email is NOT automatically spam. A real venue
 owner or a reader suggesting a place, even cold, is a venue_submission and IS

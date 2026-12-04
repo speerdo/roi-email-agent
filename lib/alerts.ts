@@ -145,6 +145,80 @@ export function humanizeDuration(ms: number): string {
   return minutes === 0 ? `${hours}h` : `${hours}h ${minutes}m`;
 }
 
+// ---- Gemini quota / billing ------------------------------------------------
+//
+// REA-1. On 2026-11-29 Gemini's prepaid credits ran out and classify calls
+// returned `402 RESOURCE_EXHAUSTED ... prepayment credits are depleted`.
+// The run alert above fired at most once: the failing message became an
+// error row, the next tick deduped it as a duplicate, the run was "clean"
+// and the alert flipped to recovered 15 minutes later while Gemini was
+// still down. A quota outage is account-wide (one key serves every brand)
+// and only clears when someone tops up credits, so it gets its own alert
+// key that stays open until a classify call actually succeeds again.
+
+/** Shared alert_state key: one Gemini account behind every brand. */
+export const GEMINI_QUOTA_ALERT_KEY = 'gemini:quota';
+
+export type GeminiQuotaKind = 'credits' | 'rate_limit';
+
+/**
+ * Classify a Gemini error message as a billing/quota failure, or null.
+ * 402 (prepaid credits depleted / billing) is `credits`; 429 or a bare
+ * RESOURCE_EXHAUSTED is `rate_limit` (the classify call already retried
+ * a 429 once, so reaching here means it persisted).
+ */
+export function geminiQuotaKind(message: string): GeminiQuotaKind | null {
+  const m = message.toLowerCase();
+  if (/"code"\s*:\s*402\b|\b402\b|prepayment credits|credits are depleted|billing/.test(m)) {
+    return 'credits';
+  }
+  if (/"code"\s*:\s*429\b|\b429\b|resource_exhausted|quota|rate limit/.test(m)) {
+    return 'rate_limit';
+  }
+  return null;
+}
+
+/**
+ * Fingerprint for the Gemini quota alert:
+ *   - a string when this run hit a quota/billing error in the classify stage;
+ *   - null when Gemini demonstrably worked (a classify call succeeded and
+ *     none hit quota), which lets an open alert announce recovery;
+ *   - undefined when the run says nothing either way (no Gemini calls),
+ *     so an open alert is left alone rather than "recovered" by an idle tick.
+ * Credits outranks rate-limit when both appear.
+ */
+export function geminiQuotaFingerprint(s: RunSummary): string | null | undefined {
+  let worst: GeminiQuotaKind | null = null;
+  for (const e of s.errors) {
+    if (e.stage !== 'classify') continue;
+    const kind = geminiQuotaKind(e.message);
+    if (kind === 'credits') worst = 'credits';
+    else if (kind === 'rate_limit' && worst === null) worst = 'rate_limit';
+  }
+  if (worst) return `gemini:${worst}`;
+  if (s.classifiedByGemini > 0) return null;
+  return undefined;
+}
+
+/** Discord text for an open Gemini quota condition. */
+export function geminiQuotaMessage(params: {
+  fingerprint: string;
+  mailbox: string;
+  failed: number;
+  action: 'post' | 'remind';
+  since?: string;
+}): string {
+  const { fingerprint, mailbox, failed, action, since } = params;
+  const lead = fingerprint === 'gemini:credits'
+    ? '🚨 **Gemini credits are depleted (402).** Classification is down for every brand.'
+    : '⚠️ **Gemini is rate-limiting us (429)** after a retry. Classification is failing.';
+  const fix = fingerprint === 'gemini:credits'
+    ? 'Top up prepaid credits at https://aistudio.google.com/ (Billing), then run `npm run retry:errors` and `npm run backfill:cards` to reclassify the error rows and card them.'
+    : 'Check quota in AI Studio; failed messages are saved as error rows for `npm run retry:errors` + `npm run backfill:cards`.';
+  const tail = action === 'remind' && since ? ` Still failing after ${since}.` : '';
+  return `${lead} Polling ${mailbox}: ${failed} message(s) failed this run.${tail} ${fix}`;
+}
+
 // ---- Persistence ----------------------------------------------------------
 
 const db = () => getDb();

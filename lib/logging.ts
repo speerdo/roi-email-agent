@@ -33,6 +33,10 @@ export interface RunSummary {
    *  300+ submissions/yr are about to start hitting Gemini. Each entry
    *  is a short description; the Discord error-alert post surfaces them. */
   filterDriftWarnings: string[];
+  /** Messages Gemini classified successfully this run. The Gemini quota
+   *  alert (lib/alerts.ts geminiQuotaFingerprint) only announces recovery
+   *  on proof that Gemini works again, i.e. this is > 0. */
+  classifiedByGemini: number;
   lastUidBefore: number | null;
   lastUidAfter: number | null;
   /**
@@ -62,6 +66,7 @@ export function newRunSummary(mailbox: string, mode: RunSummary['mode'], lastUid
     markedRead: 0,
     skippedByAgeCutoff: -1,
     filterDriftWarnings: [],
+    classifiedByGemini: 0,
     lastUidBefore,
     lastUidAfter: lastUidBefore,
     highestPersistedUid: null,
@@ -110,6 +115,7 @@ export function toJSON(s: RunSummary): Record<string, unknown> {
     markedRead: s.markedRead,
     skippedByAgeCutoff: s.skippedByAgeCutoff,
     filterDriftWarnings: s.filterDriftWarnings,
+    classifiedByGemini: s.classifiedByGemini,
     lastUidBefore: s.lastUidBefore,
     lastUidAfter: s.lastUidAfter,
     nextSince: s.nextSince,

@@ -5,6 +5,7 @@
 // lib/mail/signature.ts and lib/smtp.ts — edit here, not there.
 
 import type { BrandProfile } from './types.js';
+import { HUMAN_WORK_RULE, COLD_PITCH_SPAM_RULE } from './shared.js';
 
 export const ROI_BRAND: BrandProfile = {
   id: 'roi',
@@ -75,7 +76,10 @@ REPLY-WORTHY (should_reply = true). These are the emails Adam cares about:
 - support: a genuine person asking about an existing listing or how the
   directory works (NOT a "where do I recycle my TV" question — that is
   recycling_help).
-- claim: someone claiming or correcting their business listing.
+- claim: someone claiming or correcting their business listing, OR anyone
+  (a customer, in a reply thread too) telling us a listed business's details
+  are wrong: closed, moved, wrong phone or hours, or it does not accept an item
+  we list it for. Thank them and say we will review it and update the listing.
 - out_of_scope: a real person/business asking for something we do NOT offer
   (buying/selling used computers or parts, repair, pickup/hauling, data
   destruction). should_reply = true, but the draft is a short, polite, honest
@@ -86,6 +90,10 @@ NOT reply-worthy (should_reply = false):
   "boost your traffic"), mass outreach, irrelevant solicitations.
 - other: newsletters/notifications that slipped the pre-filters, anything
   ambiguous or not needing a response.
+
+${COLD_PITCH_SPAM_RULE}
+
+${HUMAN_WORK_RULE}
 
 IMPORTANT: an unsolicited cold email from a stranger is NOT automatically spam.
 A genuine e-waste business asking to be listed (even if cold) is a
