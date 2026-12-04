@@ -263,6 +263,28 @@ export async function postPlainMessage(channelId: string, content: string): Prom
 }
 
 /**
+ * POST a plain message, optionally as a reply to an existing message (the
+ * approval card) so it threads visually under it. Mentions are disabled:
+ * the follow-up quotes inbound mail, which must never ping anyone.
+ * `fail_if_not_exists: false` posts a normal message if the card is gone.
+ */
+export async function postReplyMessage(channelId: string, content: string, replyToMessageId?: string): Promise<void> {
+  const body: Record<string, unknown> = { content, allowed_mentions: { parse: [] } };
+  if (replyToMessageId) {
+    body.message_reference = { message_id: replyToMessageId, fail_if_not_exists: false };
+  }
+  const r = await fetch(`${API_BASE}/channels/${channelId}/messages`, {
+    method: 'POST',
+    headers: authHeaders(),
+    body: JSON.stringify(body),
+  });
+  if (!r.ok) {
+    const text = await r.text();
+    throw new Error(`discord postReplyMessage failed: ${r.status} ${text.slice(0, 300)}`);
+  }
+}
+
+/**
  * PATCH an existing card (message) with a new payload. Used to flip a
  * card to "Sent" / "Skipped" / "Send failed" and remove its buttons.
  *

@@ -27,10 +27,13 @@ import {
   deferInteraction,
   buildResolvedCardPayload,
   cardTitle,
+  postReplyMessage,
   type CardRow,
 } from '../lib/discord/rest.js';
 import { getBrand, type BrandProfile } from '../lib/brands/index.js';
 import { getBrandEnv } from '../lib/brands/env.js';
+import { needsListingFollowup, buildFollowupMessage } from '../lib/followup.js';
+import { extractListingRequest } from '../lib/gemini/index.js';
 import { getDiscordEnv } from '../types/env.js';
 
 // Disable body parsing — we need the raw body for Ed25519 verification.
@@ -349,6 +352,10 @@ async function doApproveWork(queueId: string, i: AnyInteraction): Promise<void> 
       })
       .where(eq(emailQueue.id, queueId));
 
+    // The mail is sent and recorded: post the listing follow-up before the
+    // card edit, so a card-edit failure can't swallow it.
+    await postListingFollowup({ row, sentText: row.draftReply, brand, channelId, cardMessageId: i.message?.id });
+
     // Edit the card to show "Sent" + strip buttons.
     await editCard(channelId, i.message?.id ?? '', buildResolvedCardPayload(cardRow, 'sent', brand.cardPrefix));
     console.log(`[discord] approve sent for ${queueId} (msg ${i.message?.id})`);
@@ -628,6 +635,8 @@ async function doEditSubmitWork(queueId: string, i: AnyInteraction): Promise<voi
       })
       .where(eq(emailQueue.id, queueId));
 
+    await postListingFollowup({ row, sentText: draft, brand, channelId, cardMessageId: i.message?.id });
+
     // Edit the original card (the one the Edit button was on, NOT a new
     // message). For modal submits, `i.message` is the original card.
     await editCard(channelId, i.message?.id ?? '', buildResolvedCardPayload(cardRow, 'sent_edited', brand.cardPrefix));
@@ -652,6 +661,70 @@ async function doEditSubmitWork(queueId: string, i: AnyInteraction): Promise<voi
         color: 0xb91c1c,
       }],
     });
+  }
+}
+
+/**
+ * REA-1: after a reply that promises a listing change is SENT, post a
+ * follow-up (business, requested changes, quote of the inbound email) as a
+ * reply to the approval card, or to FOLLOWUP_DISCORD_CHANNEL_ID when set.
+ * Best-effort and never throws: the email is already sent, and a follow-up
+ * failure must not flip the row or the card to "send failed". Runs once
+ * per row because the approve claim (pending|error -> sending) already
+ * guarantees a single send.
+ */
+async function postListingFollowup(params: {
+  row: typeof emailQueue.$inferSelect;
+  sentText: string;
+  brand: BrandProfile;
+  channelId: string;
+  cardMessageId: string | undefined;
+}): Promise<void> {
+  const { row, sentText, brand, channelId, cardMessageId } = params;
+  try {
+    const decision = needsListingFollowup({ category: row.category, sentText });
+    if (!decision.needed) return;
+
+    let business: string | null = null;
+    let changes: string[] = [];
+    try {
+      ({ business, changes } = await extractListingRequest({
+        from: row.fromAddr,
+        subject: row.subject ?? '',
+        snippet: row.bodySnippet ?? '',
+      }));
+    } catch (err) {
+      // Gemini down or out of credits: still post, the quote carries it.
+      console.warn(`[discord] follow-up extraction failed for ${row.id}:`, (err as Error).message);
+    }
+
+    const content = buildFollowupMessage({
+      brand,
+      category: row.category,
+      fromName: row.fromName,
+      fromAddr: row.replyTo ?? row.fromAddr,
+      subject: row.subject,
+      business,
+      changes,
+      promise: decision.promise,
+      inbound: row.bodySnippet ?? '',
+    });
+    const override = process.env.FOLLOWUP_DISCORD_CHANNEL_ID;
+    if (override) {
+      await postReplyMessage(override, content);
+    } else {
+      try {
+        await postReplyMessage(channelId, content, cardMessageId);
+      } catch (err) {
+        // A reply needs Read Message History in the channel; if the bot
+        // lacks it, post the follow-up as a plain message instead.
+        console.warn(`[discord] follow-up reply failed for ${row.id}, posting plain:`, (err as Error).message);
+        await postReplyMessage(channelId, content);
+      }
+    }
+    console.log(`[discord] listing follow-up posted for ${row.id} (${decision.reason})`);
+  } catch (err) {
+    console.error(`[discord] listing follow-up failed for ${row.id}:`, (err as Error).message);
   }
 }
 

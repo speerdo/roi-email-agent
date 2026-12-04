@@ -5,6 +5,7 @@
 // eBikeLocal's prompt, categories, prefilter marks and signature.
 
 import type { BrandProfile } from './types.js';
+import { HUMAN_WORK_RULE, COLD_PITCH_SPAM_RULE } from './shared.js';
 
 export const EBIKELOCAL_BRAND: BrandProfile = {
   id: 'ebikelocal',
@@ -90,6 +91,10 @@ Facts you may state:
   "spam", should_reply false.
 - Notifications, automated mail and anything ambiguous with no reply needed ->
   "other", should_reply false.
+
+${COLD_PITCH_SPAM_RULE}
+
+${HUMAN_WORK_RULE}
 
 IMPORTANT: an unsolicited cold email is NOT automatically spam. A real shop
 owner or rider writing in, even cold, is reply-worthy. Judge by intent and
