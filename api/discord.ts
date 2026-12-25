@@ -7,7 +7,7 @@
 // IMPORTANT: raw body required for signature verification. We export
 // `config` with bodyParser:false so Vercel hands us the un-parsed stream.
 
-import type { VercelRequest, VercelResponse } from '@vercel/node';
+import type { VercelRequest, VercelResponse } from '../types/vercel.js';
 import { waitUntil } from '@vercel/functions';
 import { and, eq, inArray } from 'drizzle-orm';
 import { getDb } from '../lib/db.js';
