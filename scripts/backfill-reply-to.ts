@@ -154,6 +154,8 @@ async function reportMistargetedReplies(db: ReturnType<typeof getDb>): Promise<v
     .where(and(
       isNotNull(emailQueue.replyTo),
       ne(emailQueue.replyTo, emailQueue.fromAddr),
+      // Nothing was or will be sent for an unreadable Reply-To.
+      ne(emailQueue.replyTo, UNREADABLE_REPLY_TO),
       inArray(emailQueue.status, ['sent', 'pending', 'rejected', 'error']),
     ));
 

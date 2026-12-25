@@ -52,13 +52,16 @@ describe('From / Reply-To reading', () => {
     '"Jane" <jane@example.com> "x" <y@evil.example>',
     '<jane@example.com> <y@evil.example>',
     'Jane (x@one.example <y@evil.example>',
+    'mailto:jane@example.com',
+    'Jane: Owner <jane@example.com>',
+    'email: jane@gmail..com',
   ])('refuses to reply rather than use the form bot for Reply-To %j', async (header) => {
     const msg = await fetchOne([`From: ${BOT}`, `Reply-To: ${header}`]);
     expect(msg.replyTo).toBe(UNREADABLE_REPLY_TO);
     expect(replyRecipient(msg)).toBeNull();
   });
 
-  it.each(['', '<>', 'N/A'])('still falls back to From for Reply-To %j', async (header) => {
+  it.each(['', '<>', 'N/A', 'undisclosed-recipients:;'])('still falls back to From for Reply-To %j', async (header) => {
     const msg = await fetchOne(['From: Jane <jane@example.com>', `Reply-To: ${header}`]);
     expect(replyRecipient(msg)).toEqual({ to: 'jane@example.com', source: 'from' });
   });

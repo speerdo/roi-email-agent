@@ -38,7 +38,9 @@ const DISPLAY_THEN_ANGLE_ADDR = new RegExp(
 export function readHeaderAddress(parsed: ParsedMail, header: 'from' | 'reply-to'): HeaderAddress {
   const first = (header === 'from' ? parsed.from : parsed.replyTo)?.value?.[0];
   const found: HeaderAddress = { address: first?.address, name: first?.name, unreadable: false };
-  if (first?.address || first?.group) return found;
+  // A `:` makes the parser read a group with no address of its own (`mailto:x@y`,
+  // `Jane: Owner <x@y>`). Those are unreadable too, not a reason to use From.
+  if (first?.address) return found;
 
   // The first occurrence, which is the one mailparser reads.
   const line = parsed.headerLines.find((h) => h.key === header)?.line ?? '';
