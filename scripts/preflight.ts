@@ -141,7 +141,7 @@ async function checkGemini() {
     return;
   }
   try {
-    const ai = new GoogleGenAI({ apiKey });
+    const ai = new GoogleGenAI({ apiKey, apiVersion: 'v1beta' });
     const res = await ai.models.generateContent({
       model,
       contents: 'Reply with exactly the two characters: OK',
