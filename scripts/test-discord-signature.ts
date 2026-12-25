@@ -20,7 +20,7 @@
 
 import 'dotenv/config';
 import crypto, { type KeyObject } from 'node:crypto';
-import type { VercelRequest, VercelResponse } from '@vercel/node';
+import type { VercelRequest, VercelResponse } from '../types/vercel.js';
 import handler from '../api/discord.js';
 import { resetEnvCache } from '../types/env.js';
 

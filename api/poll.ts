@@ -1,4 +1,4 @@
-import type { VercelRequest, VercelResponse } from '@vercel/node';
+import type { VercelRequest, VercelResponse } from '../types/vercel.js';
 import { eq } from 'drizzle-orm';
 import { fetchSinceUid, withImap, markSeenBatch } from '../lib/imap.js';
 import { getEnv } from '../lib/env.js';

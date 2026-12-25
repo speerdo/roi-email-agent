@@ -7,7 +7,7 @@
 // IMPORTANT: raw body required for signature verification. We export
 // `config` with bodyParser:false so Vercel hands us the un-parsed stream.
 
-import type { VercelRequest, VercelResponse } from '@vercel/node';
+import type { VercelRequest, VercelResponse } from '../types/vercel.js';
 import { waitUntil } from '@vercel/functions';
 import { and, eq, inArray } from 'drizzle-orm';
 import { getDb } from '../lib/db.js';
@@ -359,7 +359,7 @@ export async function doApproveWork(queueId: string, i: AnyInteraction): Promise
           })
           .where(eq(emailQueue.id, queueId));
       },
-      followup: () => postListingFollowup({ row, sentText: draftReply, brand, channelId, cardMessageId: i.message?.id }),
+      followup: () => postListingFollowup({ row, senderAddr: recipient.to, sentText: draftReply, brand, channelId, cardMessageId: i.message?.id }),
       // Edit the card to show "Sent" + strip buttons.
       editSentCard: () => editCard(channelId, i.message?.id ?? '', buildResolvedCardPayload(cardRow, 'sent', brand.cardPrefix)),
     });
@@ -645,7 +645,7 @@ export async function doEditSubmitWork(queueId: string, i: AnyInteraction): Prom
           })
           .where(eq(emailQueue.id, queueId));
       },
-      followup: () => postListingFollowup({ row, sentText: draft, brand, channelId, cardMessageId: i.message?.id }),
+      followup: () => postListingFollowup({ row, senderAddr: recipient.to, sentText: draft, brand, channelId, cardMessageId: i.message?.id }),
       // Edit the original card (the one the Edit button was on, NOT a new
       // message). For modal submits, `i.message` is the original card.
       editSentCard: () => editCard(channelId, i.message?.id ?? '', buildResolvedCardPayload(cardRow, 'sent_edited', brand.cardPrefix)),
@@ -689,12 +689,14 @@ export async function doEditSubmitWork(queueId: string, i: AnyInteraction): Prom
  */
 async function postListingFollowup(params: {
   row: typeof emailQueue.$inferSelect;
+  /** The address the reply went to (replyRecipient), not the raw Reply-To. */
+  senderAddr: string;
   sentText: string;
   brand: BrandProfile;
   channelId: string;
   cardMessageId: string | undefined;
 }): Promise<void> {
-  const { row, sentText, brand, channelId, cardMessageId } = params;
+  const { row, senderAddr, sentText, brand, channelId, cardMessageId } = params;
   try {
     const decision = needsListingFollowup({ category: row.category, sentText });
     if (!decision.needed) return;
@@ -703,7 +705,7 @@ async function postListingFollowup(params: {
     let changes: string[] = [];
     try {
       ({ business, changes } = await extractListingRequest({
-        from: row.replyTo ?? row.fromAddr,
+        from: senderAddr,
         subject: row.subject ?? '',
         snippet: row.bodySnippet ?? '',
       }));
@@ -716,7 +718,7 @@ async function postListingFollowup(params: {
       brand,
       category: row.category,
       fromName: row.fromName,
-      fromAddr: row.replyTo ?? row.fromAddr,
+      fromAddr: senderAddr,
       subject: row.subject,
       business,
       changes,

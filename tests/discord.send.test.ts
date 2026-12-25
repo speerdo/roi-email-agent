@@ -180,6 +180,17 @@ describe('follow-up reply fallback', () => {
     expect(h.extract.mock.calls[0]?.[0]).toMatchObject({ from: 'owner@shop.example' });
   });
 
+  it.each([
+    ['approve', () => doApproveWork('row-1', approveTap)],
+    ['edit_submit', () => doEditSubmitWork('row-1', editSubmit)],
+  ])('%s: the follow-up names the address replied to, not a rejected Reply-To', async (_, run) => {
+    h.row.replyTo = 'noreply@forms.example';
+    await run();
+    expect(h.extract.mock.calls[0]?.[0]).toMatchObject({ from: 'shop@example.com' });
+    expect(h.postReplyMessage.mock.calls[0]?.[1]).toContain('shop@example.com');
+    expect(h.postReplyMessage.mock.calls[0]?.[1]).not.toContain('noreply');
+  });
+
   it('honours a trimmed FOLLOWUP_DISCORD_CHANNEL_ID and ignores a blank one', async () => {
     process.env.FOLLOWUP_DISCORD_CHANNEL_ID = '  ';
     await doApproveWork('row-1', approveTap);
