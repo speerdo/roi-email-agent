@@ -88,13 +88,13 @@ async function checkImap() {
     await client.connect();
     const lock = await client.getMailboxLock('INBOX');
     try {
-      const status = await client.status('INBOX', { messages: true, unseen: true });
+      const status = (await client.status('INBOX', { messages: true, unseen: true })) || undefined;
       const mailboxes = await client.list();
       const top = (mailboxes || []).slice(0, 10).map((m) => m.path).join(', ');
       record({
         name: 'imap',
         ok: true,
-        detail: `INBOX messages=${status.messages} unseen=${status.unseen}; mailboxes: ${top}${(mailboxes || []).length > 10 ? ' ...' : ''}`,
+        detail: `INBOX messages=${status?.messages} unseen=${status?.unseen}; mailboxes: ${top}${(mailboxes || []).length > 10 ? ' ...' : ''}`,
       });
     } finally {
       lock.release();

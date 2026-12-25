@@ -25,6 +25,7 @@ import { eq, and, isNull, isNotNull, ne, inArray } from 'drizzle-orm';
 import { getDb } from '../lib/db.js';
 import { emailQueue } from '../db/schema.js';
 import { connectImap } from '../lib/imap.js';
+import { readHeaderAddress, UNREADABLE_REPLY_TO } from '../lib/mail/address.js';
 
 const MAILBOX = 'INBOX';
 const FETCH_QUERY = { uid: true, source: true } as const;
@@ -90,7 +91,8 @@ async function main() {
           if (!meta) continue;
           if (!raw.source) { missing++; continue; }
           const parsed = await simpleParser(raw.source);
-          const replyToValue = parsed.replyTo?.value?.[0]?.address;
+          const reply = readHeaderAddress(parsed, 'reply-to');
+          const replyToValue = reply.unreadable ? UNREADABLE_REPLY_TO : reply.address;
           if (typeof replyToValue === 'string' && replyToValue.length > 0) {
             await db
               .update(emailQueue)
