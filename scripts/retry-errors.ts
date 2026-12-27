@@ -59,7 +59,12 @@ async function main() {
         from: r.fromAddr,
         subject: r.subject ?? '',
         snippet: r.bodySnippet ?? '',
-      }, brand), `${r.subject ?? ''}\n${r.bodySnippet ?? ''}`);
+      }, brand), {
+        // Only the cleaned body is stored on the row.
+        subject: r.subject ?? '',
+        body: r.bodySnippet ?? '',
+        cleaned: r.bodySnippet ?? '',
+      });
 
       // recycling_help override — mirrors the runner's logic.
       let draftReply = classify.draft_reply || null;

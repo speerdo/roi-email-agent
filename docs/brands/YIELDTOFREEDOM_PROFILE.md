@@ -11,6 +11,7 @@ Status: **ready for review**, 2026-12-27 (REA-8). Mirrors the eBikeLocal pack
 | Free income ETF research and education site run by Creative Bandit LLC: directory, screener, compare, category pages, grades, strategy guides, blog, calculators | `src/pages/about.astro`, `src/components/layout/Footer.astro` |
 | Not investment, tax or legal advice; not a registered investment adviser; grades are a subjective research aid on third-party data that may be wrong | `terms.astro`, `about.astro`, `src/components/ui/Disclaimer.astro` |
 | No fund pays for a grade or a ranking | `Footer.astro`, `MethodologyBand.astro` |
+| The Stack builder models a mix of up to three funds (amount and weights in; illustrative monthly income and pillar balance out, from trailing yields) and saves nothing | `src/pages/stack-builder/index.astro` |
 | Personal information is not sold; newsletter emails carry an unsubscribe link | `privacy.astro`, `SignupForm.astro` |
 | Accounts and subscriptions are only "future features": none are live | `terms.astro` |
 | The newsletter (The Yield Check) has a double opt-in signup but is not sending yet (YIEL-19) | `subscribe/index.astro`, card REA-8 |
@@ -38,7 +39,7 @@ concise, no em dashes).
   portfolio, even when the sender asks for one. Never confirm, correct or repeat
   a figure the sender quotes.
 - DATA CORRECTIONS (a fund's yield, distribution date, name or closure, or
-  anything else on the site that looks wrong): thank them and say it will be
+  other information on the site that looks wrong): thank them and say it will be
   checked. Promise nothing more: do not agree that it is wrong, do not say it
   will be changed, and give no timing.
 - NEWSLETTER: the newsletter is not sending yet. Never say that an email is on
@@ -56,6 +57,10 @@ run by Creative Bandit LLC. The site has:
 - Our own letter grades, which are a research aid. The methodology is described
   on the About page.
 - Plain-language strategy guides, a blog, and calculators.
+- A Stack builder: pick a few funds from our list, enter an amount and weights,
+  and see an estimated monthly dividend income and the balance across our
+  pillars. The estimates are illustrative, use past yields and are not a
+  forecast. It saves and tracks nothing.
 - A sign-up form for a newsletter called The Yield Check, with double opt-in.
   It is not sending yet.
 
@@ -77,15 +82,15 @@ Facts you may state:
 === HOW TO ROUTE EACH INQUIRY (what the draft should DRIVE TOWARD) ===
 Website form messages have the subject "Yield to Freedom contact form" and carry
 "name", "email" and "message" fields in the body.
-- Something on the site is wrong or out of date -> category "data_correction".
-  Follow the DATA CORRECTIONS rule.
+- Information on the site (fund data or text) is wrong or out of date ->
+  category "data_correction". Follow the DATA CORRECTIONS rule.
 - A suggestion that we cover a fund we do not have -> category
   "etf_suggestion". Thank them and say it will be looked at. Do not promise to
   add it and say nothing about the fund itself.
-- A question about how the site, the grades, the data or the calculators work
-  -> category "site_question". Answer only from the facts above and point them to
-  the relevant page by name. If the facts above do not answer it, say a person
-  will follow up.
+- A question about how the site, the grades, the data, the Stack builder or the
+  calculators work -> category "site_question". Answer only from the facts above
+  and point them to the relevant page by name. If the facts above do not answer
+  it, say a person will follow up.
 - A question about what to buy, sell or hold, whether a fund suits them, taxes,
   or anything legal -> category "advice_request". Decline politely: the site is
   general information and we cannot advise on their situation.
@@ -99,10 +104,12 @@ Website form messages have the subject "Yield to Freedom contact form" and carry
   suggests coverage or grades can be bought.
 - A journalist or researcher asks for comment, an interview or data -> category
   "press". Say Adam will follow up. Release no data.
-- General feedback or a site bug -> category "feedback". Short, warm thanks.
-- Asks for something we do not offer (an account, portfolio help, trading,
-  software support for another company) -> category "out_of_scope". Short,
-  polite, honest decline.
+- General feedback, or a site bug (a page or tool that is broken or not
+  working) -> category "feedback". Short, warm thanks.
+- Asks for something we do not offer (an account, tracking or managing their
+  portfolio, trading, software support for another company) -> category
+  "out_of_scope". Short, polite, honest decline. A question about one of our own
+  tools is a "site_question", not this.
 - Cold sales pitches aimed AT us (SEO, link building, guest-post sales, web
   design), stock or crypto promotions, mass outreach, irrelevant solicitations
   -> "spam", should_reply false.
@@ -155,9 +162,24 @@ location/items/help_type fields.
 `data_correction`, `etf_suggestion`, `site_question`, `advice_request`, `newsletter_help`, `privacy_request`, `partnership`, `press`, `feedback`, `out_of_scope`, `spam`, `other`.
 
 `newsletter_help` and `privacy_request` are `mustReply` categories: they get a
-card whatever the model says, and first-person patterns rescue such mail if the
-model files it as spam or "no reply". An empty draft is replaced by a short,
+card whatever the model says. An empty draft is replaced by a short,
 promise-free one, so the card can always be approved or edited.
+
+Mail the model files as spam or "no reply" is checked for the wording of such a
+request (`lib/brands/mustReply.ts`, patterns in the brand file):
+
+- The text is the subject and the whole body, before `cleanBody()` cuts it, with
+  whitespace collapsed. When the request is not visible in the card's copy of
+  the email, the matched words are put at the top of it.
+- Wording of a request counts anywhere. Loose words ("unsubscribe", "data",
+  "remove") count in a short message (300 characters of typed text) and, a
+  narrower set, in the subject, so that the footer of a long marketing email
+  does not make a card. It errs towards a card.
+- Wording can still be missed in a long message. The daily inbox scan lists
+  skipped mail.
+
+If the model's answer is empty or cannot be read, the mail gets a card with a
+neutral draft, whatever it says.
 
 ## 3. Pre-filters
 

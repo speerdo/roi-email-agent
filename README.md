@@ -193,7 +193,8 @@ pre-filter config, signature, per-brand env prefix). Per brand:
   filter either (its contact form and shop-claim mail must reach Gemini);
   only DMARC and bounce apply. Yield to Freedom is the same.
 - **Must-reply mail (YTF):** newsletter problems and privacy requests get a card
-  whatever the model says (`mustReply` in the profile).
+  whatever the model says, and so does mail the model gave no readable answer on
+  (`mustReply` in the profile).
 - **Newsletter capture (DD):** a matched signup is parsed
   (`email : x` body line, page name from the subject suffix), upserted
   into `newsletter_subscribers` (unique per brand+email), and announced

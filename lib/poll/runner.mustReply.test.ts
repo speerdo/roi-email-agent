@@ -20,8 +20,10 @@ vi.mock('../db.js', () => ({
 
 const classifyMock = vi.fn();
 vi.mock('../gemini/index.js', () => ({ classifyAndDraft: (...args: unknown[]) => classifyMock(...args) }));
+const { parseClassifyResult } = await vi.importActual<typeof import('../gemini/index.js')>('../gemini/index.js');
 
 import { processMessage, type RoutingPolicy } from './runner.js';
+import { UNREADABLE_DRAFT } from '../brands/mustReply.js';
 import { newRunSummary } from '../logging.js';
 import { YIELDTOFREEDOM_BRAND } from '../brands/yieldtofreedom.js';
 import type { FetchedMessage } from '../imap.js';
@@ -70,6 +72,35 @@ beforeEach(() => {
 });
 
 describe('Yield to Freedom must-reply mail in the poll', () => {
+  const padding = 'I have been reading the site for a while and I like how the grades are laid out. '.repeat(5);
+
+  it('matches a request that wraps over two lines', async () => {
+    const { post } = await run(`message : ${padding}\nPlease delete the copy of\nmy data.`);
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(inserted[0]).toMatchObject({ category: 'privacy_request', status: 'pending' });
+  });
+
+  it('matches a request below "Thanks," and shows it on the card', async () => {
+    const { result, post } = await run('message : Hello there\n\nThanks,\nPat\n\nPS please delete my data');
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(result.markRead).toBe(false);
+    expect(inserted[0]).toMatchObject({ category: 'privacy_request', status: 'pending' });
+    expect(String(inserted[0]?.bodySnippet)).toContain('please delete my data');
+  });
+
+  it.each(['', 'Sorry, I cannot do that.'])('cards an unreadable model reply: %j', async (raw) => {
+    classifyMock.mockResolvedValue(parseClassifyResult(raw));
+    const { result, post } = await run('message : A quick note about the site.');
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(result.markRead).toBe(false);
+    expect(inserted[0]).toMatchObject({
+      category: 'other',
+      shouldReply: true,
+      status: 'pending',
+      draftReply: UNREADABLE_DRAFT,
+    });
+  });
+
   it('posts a card with a draft and leaves it unread', async () => {
     const { result, post } = await run('name : Pat\nemail : pat@example.com\nmessage : Please delete my data.');
     expect(post).toHaveBeenCalledTimes(1);
@@ -85,7 +116,8 @@ describe('Yield to Freedom must-reply mail in the poll', () => {
   });
 
   it('still skips ordinary spam', async () => {
-    const { result, post } = await run('message : Buy our backlinks. Click to unsubscribe.');
+    const pitch = 'Buy our backlinks and watch your pages climb the rankings. '.repeat(8);
+    const { result, post } = await run(`message : ${pitch}\nClick here to unsubscribe.`);
     expect(post).not.toHaveBeenCalled();
     expect(result.markRead).toBe(true);
     expect(updated[0]).toMatchObject({ status: 'skipped', skipReason: 'spam' });

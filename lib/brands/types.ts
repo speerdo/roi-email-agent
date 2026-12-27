@@ -54,9 +54,14 @@ export interface BrandSignatureConfig {
 /** Mail a person must see, whatever the model decides (lib/brands/mustReply.ts). */
 export interface BrandMustReply {
   category: string;
-  /** Subject or body text that forces this category when the model would not
-   *  have posted a card. */
+  /** Wording that forces this category, anywhere in the subject or body, when
+   *  the model would not have posted a card. */
   patterns: readonly RegExp[];
+  /** Bare words that also count in the subject line. */
+  subjectPatterns: readonly RegExp[];
+  /** Looser wording for a short message (and its subject), which can't be a
+   *  marketing footer. */
+  briefPatterns: readonly RegExp[];
   /** Used when the model wrote no draft. */
   fallbackDraft: string;
 }

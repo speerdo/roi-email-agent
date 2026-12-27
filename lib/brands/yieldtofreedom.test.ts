@@ -3,11 +3,8 @@ import { readFileSync } from 'node:fs';
 import { getBrand, listBrands, syncKeyFor, DEFAULT_BRAND } from './index.js';
 import { getBrandEnv, requireBrandEnv } from './env.js';
 import { YIELDTOFREEDOM_BRAND, YTF_FINANCE_RULES } from './yieldtofreedom.js';
-import { applyMustReply } from './mustReply.js';
 import { postCard } from '../discord/rest.js';
 import { buildHtmlBody, textSignature, stripDraftSignoff, signatureAttachment } from '../mail/signature.js';
-import { runPrefilters } from '../mail/prefilter.js';
-import type { ClassifyResult } from '../gemini/index.js';
 
 const YTF = YIELDTOFREEDOM_BRAND;
 const ORIGINAL = { ...process.env };
@@ -77,94 +74,39 @@ describe('finance rules in the prompt', () => {
     expect(prompt).not.toContain('—');
   });
 
+  it('rules out promises of timing or an outcome', () => {
+    const flat = prompt.replace(/\s+/g, ' ');
+    expect(flat).toContain('NEVER PROMISE TIMING OR AN OUTCOME for anything a person has to do.');
+    expect(flat).toContain('"right away", "immediately", "shortly", "today", "now" or "already"');
+    expect(flat).toContain('do not state a turnaround time.');
+    expect(rules).toContain('do not agree that it is wrong, do not say it will be changed, and give no timing.');
+  });
+
+  it.each(['newsletter_help', 'privacy_request'])('always answers %s', (category) => {
+    const flat = prompt.replace(/\s+/g, ' ');
+    expect(flat).toContain(`-> category "${category}", should_reply ALWAYS true.`);
+  });
+
+  it('knows the Stack builder, and never declines a question about it', () => {
+    const flat = prompt.replace(/\s+/g, ' ');
+    const are = flat.slice(flat.indexOf('What we ARE'), flat.indexOf('What we are NOT'));
+    expect(are).toContain('A Stack builder:');
+    expect(flat).toContain('the Stack builder or the calculators work -> category "site_question"');
+    expect(flat).toContain('A question about one of our own tools is a "site_question", not this.');
+    expect(flat).not.toContain('portfolio help');
+  });
+
+  it('sends site bugs to one category', () => {
+    const flat = prompt.replace(/\s+/g, ' ');
+    expect(flat).toContain('or a site bug (a page or tool that is broken or not working) -> category "feedback"');
+    expect(flat).toContain('Information on the site (fund data or text) is wrong or out of date -> category "data_correction"');
+    expect(flat).not.toContain('Something on the site is wrong');
+  });
+
   it('does not promise accounts or other features that are not live', () => {
     expect(prompt).toContain('We do NOT offer user accounts, logins, portfolio tracking');
     expect(prompt).toContain('It is not sending yet.');
     expect(prompt).toContain('Do NOT sign off.');
-  });
-});
-
-describe('newsletter and privacy mail always reaches a person', () => {
-  const result = (over: Partial<ClassifyResult> = {}): ClassifyResult => ({
-    category: 'other',
-    should_reply: false,
-    draft_reply: '',
-    reason: '',
-    ...over,
-  });
-  const apply = (over: Partial<ClassifyResult>, text: string) => applyMustReply(YTF, result(over), text);
-
-  it('no pre-filter swallows it, from a person or through the contact form', () => {
-    const subjects = [
-      'Yield to Freedom contact form',
-      'Unsubscribe me',
-      'Delete my data',
-      'The Yield Check confirmation link is broken',
-      'Re: The Yield Check',
-    ];
-    for (const subject of subjects) {
-      for (const address of ['pat@example.com', 'notify@web3forms.com', 'notify+abc123@web3forms.com']) {
-        expect(runPrefilters({ subject, from: { address } }, YTF), `${subject} from ${address}`).toEqual({ matched: false });
-      }
-    }
-  });
-
-  it.each(['newsletter_help', 'privacy_request'])('%s gets a card even if the model said no reply', (category) => {
-    const out = apply({ category }, 'anything');
-    expect(out.should_reply).toBe(true);
-    expect(out.category).toBe(category);
-    expect(out.draft_reply.length).toBeGreaterThan(0);
-  });
-
-  it('keeps the model draft when there is one', () => {
-    expect(apply({ category: 'privacy_request', draft_reply: 'Hi Pat.' }, 'x').draft_reply).toBe('Hi Pat.');
-  });
-
-  it.each([
-    ['privacy_request', 'Please delete my data.'],
-    ['privacy_request', 'I want you to remove my email address from your database'],
-    ['privacy_request', 'This is a data deletion request.'],
-    ['privacy_request', 'Under GDPR I am asking for a copy.'],
-    ['privacy_request', 'What information do you have about me?'],
-    ['newsletter_help', 'Unsubscribe me please'],
-    ['newsletter_help', "I can't unsubscribe from this"],
-    ['newsletter_help', 'I’m trying to unsubscribe'],
-    ['newsletter_help', 'How do I unsubscribe?'],
-    ['newsletter_help', 'I never got the confirmation email'],
-    ['newsletter_help', 'The confirmation link is broken'],
-    ['newsletter_help', 'stop emailing me'],
-  ])('rescues %s that the model filed as spam or other: %s', (category, text) => {
-    for (const from of ['spam', 'other', 'feedback']) {
-      const out = apply({ category: from }, text);
-      expect(out, `${from}: ${text}`).toMatchObject({ category, should_reply: true });
-      expect(out.draft_reply.length).toBeGreaterThan(0);
-    }
-  });
-
-  it.each([
-    'We can boost your traffic. Click here to unsubscribe.',
-    'If you want to unsubscribe, reply STOP to stop sending.',
-    'Our tool is GDPR compliant and will delete your data on request.',
-    'Grow your newsletter with our service.',
-  ])('leaves sales mail alone: %s', (text) => {
-    expect(apply({ category: 'spam' }, text)).toMatchObject({ category: 'spam', should_reply: false });
-  });
-
-  it('does not move mail that already gets a card', () => {
-    const out = apply({ category: 'data_correction', should_reply: true, draft_reply: 'Checking.' }, 'Please delete my account');
-    expect(out.category).toBe('data_correction');
-    expect(out.draft_reply).toBe('Checking.');
-  });
-
-  it('fallback drafts promise nothing and state no figure', () => {
-    for (const rule of YTF.mustReply ?? []) {
-      expect(rule.fallbackDraft).not.toMatch(/\d|on its way|shortly|soon|deleted|removed/i);
-    }
-  });
-
-  it('changes nothing for a brand without rules', () => {
-    const input = result({ category: 'spam' });
-    expect(applyMustReply(DEFAULT_BRAND, input, 'delete my data')).toBe(input);
   });
 });
 

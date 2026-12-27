@@ -370,7 +370,18 @@ export async function processMessage(
   }
 
   summary.classifiedByGemini += 1;
-  classify = applyMustReply(brand, classify, `${msg.subject ?? ''}\n${snippet}`);
+  // Matched against the whole body: cleanBody() cuts at a "Thanks," line and at
+  // 2000 characters, and a request can sit below either.
+  classify = applyMustReply(brand, classify, {
+    subject: msg.subject ?? '',
+    body: msg.text || msg.textSnippet,
+    cleaned: snippet,
+  });
+  // What the card and the row show, led by the words that forced the card when
+  // they would otherwise be missing from it.
+  const shownSnippet = classify.mustReplyExcerpt
+    ? `[Further down: …${classify.mustReplyExcerpt}…]\n\n${snippet}`
+    : snippet;
 
   // 4. Insert the row as pending, then apply routing.
   //
@@ -420,7 +431,7 @@ export async function processMessage(
     fromName: msg.fromName,
     replyTo: msg.replyTo,
     subject: msg.subject,
-    bodySnippet: snippet,
+    bodySnippet: shownSnippet,
     category: classify.category,
     shouldReply: classify.should_reply,
     draftReply,
@@ -454,7 +465,7 @@ export async function processMessage(
     replyTo: msg.replyTo,
     subject: msg.subject,
     receivedAt: msg.receivedAt,
-    bodySnippet: snippet,
+    bodySnippet: shownSnippet,
     routing: routingLabel,
   });
 
@@ -496,7 +507,7 @@ export async function processMessage(
             replyTo: msg.replyTo,
             subject: msg.subject,
             receivedAt: msg.receivedAt,
-            bodySnippet: snippet,
+            bodySnippet: shownSnippet,
             routing: routingLabel,
           },
           rowId,
