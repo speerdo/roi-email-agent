@@ -20,7 +20,6 @@ import { ImapFlow } from 'imapflow';
 import { listBrands, type BrandProfile } from '../lib/brands/index.js';
 import {
   StateFileError,
-  appendUrlPasswords,
   collectInboxScan,
   errorMessage,
   exitCodeForReport,
@@ -28,10 +27,12 @@ import {
   formatReportText,
   imapSearchSince,
   loadStateFile,
+  mailboxCredentials,
   markHandledInFile,
   nextStateAfterScan,
   resolveSince,
   sanitizeErrorText,
+  scanSecrets,
   toDate,
   writeStateAtomic,
   type InboxScanState,
@@ -95,18 +96,7 @@ function parseArgs(argv: string[]): CliArgs {
 }
 
 function envSecrets(): string[] {
-  const secrets = ['EMAIL_PASS', 'DD_EMAIL_PASS', 'EBL_EMAIL_PASS', 'DATABASE_URL', 'EBL_DATABASE_URL']
-    .map((key) => process.env[key])
-    .filter((value): value is string => typeof value === 'string' && value.length > 0);
-  return appendUrlPasswords(secrets, [process.env.DATABASE_URL, process.env.EBL_DATABASE_URL]);
-}
-
-function credentialsFor(brand: BrandProfile): { user: string; pass: string } | null {
-  const prefix = brand.envPrefix;
-  const user = process.env[prefix ? `${prefix}_EMAIL_USER` : 'EMAIL_USER'];
-  const pass = process.env[prefix ? `${prefix}_EMAIL_PASS` : 'EMAIL_PASS'];
-  if (!user || !pass) return null;
-  return { user, pass };
+  return scanSecrets(process.env, listBrands());
 }
 
 // ---- Queue (read-only transaction) ---------------------------------------
@@ -352,8 +342,7 @@ async function runScan(args: CliArgs): Promise<number> {
       brands: listBrands(),
       readQueue: readQueueRows,
       readMailbox: (brand) => {
-        const creds = credentialsFor(brand);
-        if (!creds) throw new Error('mailbox credentials are not configured');
+        const creds = mailboxCredentials(brand, process.env);
         if (!host) throw new Error('EMAIL_IMAP_HOST is not set');
         if (!Number.isInteger(port) || port <= 0) throw new Error('EMAIL_IMAP_PORT is not valid');
         return readMailboxHeaders(brand, creds, host, port, since);

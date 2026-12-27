@@ -399,6 +399,39 @@ export function maskLoginCodes(input: string): string {
   return codeFirst.replace(ENTER_RE, (_match, lead: string, _code: string, trail: string) => `${lead}<code>${trail}`);
 }
 
+/** The env var name of one of a brand's mailbox settings. */
+function mailboxVar(brand: BrandProfile, name: 'USER' | 'PASS'): string {
+  return brand.envPrefix ? `${brand.envPrefix}_EMAIL_${name}` : `EMAIL_${name}`;
+}
+
+/** A brand with neither half of its mailbox login set. */
+export class NotConfiguredError extends Error {}
+
+/** A brand's mailbox login. Throws when it is absent or only half there. */
+export function mailboxCredentials(
+  brand: BrandProfile,
+  env: Readonly<Record<string, string | undefined>>,
+): { user: string; pass: string } {
+  const user = env[mailboxVar(brand, 'USER')];
+  const pass = env[mailboxVar(brand, 'PASS')];
+  if (user && pass) return { user, pass };
+  if (!user && !pass) throw new NotConfiguredError('mailbox credentials are not configured');
+  throw new Error(`mailbox credentials are incomplete (set both ${mailboxVar(brand, 'USER')} and ${mailboxVar(brand, 'PASS')})`);
+}
+
+/** Every value the report must never print: each brand's mailbox password and
+ *  the database URLs, plus the passwords inside those URLs. */
+export function scanSecrets(
+  env: Readonly<Record<string, string | undefined>>,
+  brands: readonly BrandProfile[],
+): string[] {
+  const keys = [...brands.map((b) => mailboxVar(b, 'PASS')), 'DATABASE_URL', 'EBL_DATABASE_URL'];
+  const secrets = keys
+    .map((key) => env[key])
+    .filter((value): value is string => typeof value === 'string' && value.length > 0);
+  return appendUrlPasswords(secrets, [env.DATABASE_URL, env.EBL_DATABASE_URL]);
+}
+
 /**
  * Add embedded URL passwords (raw and percent-decoded) to a secrets list.
  * Unparseable URLs are ignored so callers can pass env values defensively.
@@ -830,6 +863,8 @@ export interface ScanReport {
   failures: SourceFailure[];
   /** Ready-to-print failure lines, also present in --json output. */
   notices: string[];
+  /** Brands not set up yet: no login and never polled. Not checked, not a failure. */
+  notConfigured: string[];
   sections: {
     directoryUpdates: SectionResult<DirectoryUpdateItem>;
     waiting: SectionResult<WaitingItem>;
@@ -862,7 +897,10 @@ export interface BuildReportInput {
 const HOUR_MS = 60 * 60 * 1000;
 const WAITING_LIMIT_MS = 48 * HOUR_MS;
 const SENDING_LIMIT_MS = 30 * 60 * 1000;
+/** REA-5 queues a recycling request until its Discord card is posted. */
+const AWAITING_CARD_LIMIT_MS = 2 * HOUR_MS;
 const FOLDER_NOT_FOUND = 'folder not found in mailbox';
+const NOT_CONFIGURED = 'not configured';
 
 const NOISE_CATEGORIES: ReadonlySet<string> = new Set([
   'newsletter',
@@ -870,6 +908,9 @@ const NOISE_CATEGORIES: ReadonlySet<string> = new Set([
   'bounce',
   'recycling_request',
 ]);
+/** REA-5 spam is shown despite its noise category: a real visitor who mistyped
+ *  their ZIP would otherwise never be noticed. */
+const SHOWN_SKIP_REASONS: ReadonlySet<string> = new Set(['recycling_form_spam']);
 const NOISE_SKIP_REASONS: ReadonlySet<string> = new Set([
   'newsletter',
   'dmarc_report',
@@ -903,6 +944,7 @@ function recipientOf(row: QueueRow): string {
 }
 
 function isSkippedNoise(row: QueueRow): boolean {
+  if (row.skipReason && SHOWN_SKIP_REASONS.has(row.skipReason)) return false;
   if (row.category && NOISE_CATEGORIES.has(row.category)) return true;
   if (row.skipReason && NOISE_SKIP_REASONS.has(row.skipReason)) return true;
   return false;
@@ -998,19 +1040,26 @@ export function buildReport(input: BuildReportInput): ScanReport {
       continue;
     }
 
-    // 3. Failed — error, or sending for over 30 minutes (no --since cutoff).
-    if (status === 'error' || status === 'sending') {
+    // 3. Failed — error, sending for over 30 minutes, or no card 2 hours after
+    // the request arrived (no --since cutoff).
+    if (status === 'error' || status === 'sending' || status === 'awaiting_draft') {
       const updatedAt = toDate(row.updatedAt) ?? toDate(row.createdAt) ?? receivedAt;
       const sendingStuck =
         status === 'sending' &&
         updatedAt !== null &&
         now.getTime() - updatedAt.getTime() > SENDING_LIMIT_MS;
-      if (status === 'error' || sendingStuck) {
-        const rawReason =
-          (row.errorDetail ?? '').trim() ||
-          (status === 'sending'
-            ? `stuck in sending since ${updatedAt ? updatedAt.toISOString() : 'unknown'}`
-            : 'no error detail recorded');
+      // Age from arrival: a failing card post keeps touching updated_at.
+      const cardOverdue =
+        status === 'awaiting_draft' &&
+        receivedAt !== null &&
+        now.getTime() - receivedAt.getTime() > AWAITING_CARD_LIMIT_MS;
+      if (status === 'error' || sendingStuck || cardOverdue) {
+        const rawReason = cardOverdue
+          ? `no Discord card yet, ${Math.floor((now.getTime() - receivedAt!.getTime()) / HOUR_MS)}h after it arrived`
+          : (row.errorDetail ?? '').trim() ||
+            (status === 'sending'
+              ? `stuck in sending since ${updatedAt ? updatedAt.toISOString() : 'unknown'}`
+              : 'no error detail recorded');
         failed.push({
           key,
           brand,
@@ -1200,6 +1249,7 @@ export function buildReport(input: BuildReportInput): ScanReport {
     ok: failures.length === 0,
     failures,
     notices,
+    notConfigured: [...new Set(checks.filter((c) => c.error === NOT_CONFIGURED).map((c) => c.brand))],
     sections: {
       directoryUpdates: { checked: queueChecked, items: directoryUpdates },
       waiting: { checked: queueChecked, items: waiting },
@@ -1264,8 +1314,14 @@ export async function collectInboxScan(input: CollectScanInput): Promise<ScanRep
         }
       }
     } catch (err) {
-      const message = errorMessage(err);
-      failures.push({ source: `${brand.id} mailbox`, error: message });
+      // No login is fine only for a brand that has never been polled. One with
+      // rows in the queue has lost its login, and that is a failure.
+      const notSetUp =
+        err instanceof NotConfiguredError &&
+        queueChecked &&
+        !queueRows.some((row) => (row.brand || 'roi') === brand.id);
+      const message = notSetUp ? NOT_CONFIGURED : errorMessage(err);
+      if (!notSetUp) failures.push({ source: `${brand.id} mailbox`, error: message });
       for (const folder of FOLDERS) {
         mailboxChecks.push({ brand: brand.id, folder, checked: false, error: message });
       }
@@ -1335,7 +1391,10 @@ export function formatReportText(report: ScanReport): string {
       `INCOMPLETE: ${n} source${n === 1 ? '' : 's'} could not be checked. Last scan time was not updated.`,
     );
   } else {
-    lines.push('All sources checked.');
+    lines.push(report.notConfigured.length === 0 ? 'All sources checked.' : 'All configured sources checked.');
+  }
+  for (const brand of report.notConfigured) {
+    lines.push(`NOT CONFIGURED ${brand} mailbox: not checked.`);
   }
 
   const s = report.sections;

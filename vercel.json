@@ -4,7 +4,8 @@
   "crons": [
     { "path": "/api/poll", "schedule": "*/15 * * * *" },
     { "path": "/api/poll/downtowndry", "schedule": "*/15 * * * *" },
-    { "path": "/api/poll/ebikelocal", "schedule": "*/15 * * * *" }
+    { "path": "/api/poll/ebikelocal", "schedule": "*/15 * * * *" },
+    { "path": "/api/poll/yieldtofreedom", "schedule": "*/15 * * * *" }
   ],
   "rewrites": [
     {

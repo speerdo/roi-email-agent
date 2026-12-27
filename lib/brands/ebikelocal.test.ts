@@ -18,7 +18,7 @@ describe('eBikeLocal brand registry', () => {
 
   it('is listed alongside the other brands, without changing the default', () => {
     const ids = listBrands().map((b) => b.id).sort();
-    expect(ids).toEqual(['downtowndry', 'ebikelocal', 'roi']);
+    expect(ids).toEqual(['downtowndry', 'ebikelocal', 'roi', 'yieldtofreedom']);
     expect(DEFAULT_BRAND.id).toBe('roi');
   });
 

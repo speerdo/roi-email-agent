@@ -20,6 +20,7 @@ import { classifyAndDraft } from '../lib/gemini/index.js';
 import { resolveCityPage } from '../lib/site/resolveCityPage.js';
 import { renderRecyclingHelp } from '../lib/mail/templates/recyclingHelp.js';
 import { getBrand } from '../lib/brands/index.js';
+import { applyMustReply } from '../lib/brands/mustReply.js';
 
 async function main() {
   const db = getDb();
@@ -53,11 +54,12 @@ async function main() {
       // Classify with the row's OWN brand prompt (REA-1). Without this every
       // retry used the ROI prompt, so a DowntownDry or eBikeLocal message
       // came back with an ROI category and draft.
-      const classify = await classifyAndDraft({
+      const brand = getBrand(r.brand);
+      const classify = applyMustReply(brand, await classifyAndDraft({
         from: r.fromAddr,
         subject: r.subject ?? '',
         snippet: r.bodySnippet ?? '',
-      }, getBrand(r.brand));
+      }, brand), `${r.subject ?? ''}\n${r.bodySnippet ?? ''}`);
 
       // recycling_help override — mirrors the runner's logic.
       let draftReply = classify.draft_reply || null;

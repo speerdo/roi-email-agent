@@ -51,6 +51,16 @@ export interface BrandSignatureConfig {
   logoFilename: string;
 }
 
+/** Mail a person must see, whatever the model decides (lib/brands/mustReply.ts). */
+export interface BrandMustReply {
+  category: string;
+  /** Subject or body text that forces this category when the model would not
+   *  have posted a card. */
+  patterns: readonly RegExp[];
+  /** Used when the model wrote no draft. */
+  fallbackDraft: string;
+}
+
 export interface BrandProfile {
   /** Registry key (e.g. "roi"). Also the `brand` column value from
    *  Task 3 onward. */
@@ -68,6 +78,8 @@ export interface BrandProfile {
   /** Every classify category this brand's prompt may emit. */
   categories: readonly string[];
   prefilter: BrandPrefilterConfig;
+  /** Requests that always get a card. Most brands have none. */
+  mustReply?: readonly BrandMustReply[];
   /** Prefix shown at the start of this brand's Discord card titles
    *  ("[ROI] Subject") so approval channels with several brands stay
    *  readable at a glance. */

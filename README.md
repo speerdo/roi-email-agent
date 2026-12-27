@@ -67,6 +67,8 @@ the four pre-filter blocks defaulted for RecycleOldTech:
   DowntownDry mailbox + approval channel (skipped cleanly when absent).
 - `EBL_EMAIL_USER`, `EBL_EMAIL_PASS`, `EBL_DISCORD_CHANNEL_ID` — the
   eBikeLocal mailbox + approval channel (skipped cleanly when absent).
+- `YTF_EMAIL_USER`, `YTF_EMAIL_PASS`, `YTF_DISCORD_CHANNEL_ID` — the
+  Yield to Freedom mailbox + approval channel (skipped cleanly when absent).
 
 ### 3. Preflight connectivity check
 
@@ -121,8 +123,8 @@ confirm the PING returns PONG.
 Once deployed to production:
 
 - **Cron:** registered in `vercel.json` — `/api/poll` (ROI) at
-  `*/15 * * * *` , `/api/poll/downtowndry` and `/api/poll/ebikelocal`
-  at the same schedule (all three fire together so the Neon database
+  `*/15 * * * *` , `/api/poll/downtowndry`, `/api/poll/ebikelocal` and
+  `/api/poll/yieldtofreedom` at the same schedule (all four fire together so the Neon database
   wakes once per 15 min and can suspend in between; the
   path-segment rewrite maps it to `/api/poll?brand=<id>` — cron
   paths stay plain, `?brand=` remains supported in the handler).
@@ -151,9 +153,9 @@ Once deployed to production:
 
 ## Cron
 
-`vercel.json` defines three crons, all at `*/15 * * * *`: `/api/poll` (the
-ROI brand, the default when `?brand=` is absent),
-`/api/poll/downtowndry` and `/api/poll/ebikelocal` (rewritten to
+`vercel.json` defines four crons, all at `*/15 * * * *`: `/api/poll` (the
+ROI brand, the default when `?brand=` is absent), `/api/poll/downtowndry`,
+`/api/poll/ebikelocal` and `/api/poll/yieldtofreedom` (rewritten to
 `/api/poll?brand=<id>`; cron paths are plain path segments, while
 the handler keeps direct `?brand=` support). The endpoint authorizes via
 the `Authorization: Bearer $CRON_SECRET` header (header-only; the secret
@@ -167,14 +169,20 @@ pre-filter config, signature, per-brand env prefix). Per brand:
 - **Env:** ROI uses the shared `EMAIL_*` / `DISCORD_CHANNEL_ID` vars.
   DowntownDry uses `DD_EMAIL_USER`, `DD_EMAIL_PASS`,
   `DD_DISCORD_CHANNEL_ID`; eBikeLocal uses `EBL_EMAIL_USER`,
-  `EBL_EMAIL_PASS`, `EBL_DISCORD_CHANNEL_ID`. A brand with missing vars is skipped cleanly
+  `EBL_EMAIL_PASS`, `EBL_DISCORD_CHANNEL_ID`; Yield to Freedom uses `YTF_EMAIL_USER`,
+  `YTF_EMAIL_PASS`, `YTF_DISCORD_CHANNEL_ID`. A brand with missing vars is skipped cleanly
   by its poll (`200 {"reason":"not_configured"}`, not a 500).
 - **Sync cursor:** `email_sync_state` is keyed `<brandId>:INBOX`
-  (`roi:INBOX`, `downtowndry:INBOX`, `ebikelocal:INBOX`) so mailboxes never share a lastUid.
+  (`roi:INBOX`, `downtowndry:INBOX`, `ebikelocal:INBOX`, `yieldtofreedom:INBOX`) so
+  mailboxes never share a lastUid.
+- **First poll of a new brand:** the cursor starts at zero, so every INBOX
+  message from the last 60 days is processed, 10 per run, whether or not it was
+  already read or answered. Tidy the inbox or move old mail out before adding
+  the login.
 - **DB rows:** `email_queue.brand` records the owning brand; approve /
   edit / reject load the row, resolve `getBrand(row.brand)` and send via
   that brand's SMTP mailbox, From name and signature. Cards are titled
-  `[ROI] ...` / `[DD] ...` / `[EBL] ...` and post to the brand's own channel; alerts go
+  `[ROI] ...` / `[DD] ...` / `[EBL] ...` / `[YTF] ...` and post to the brand's own channel; alerts go
   to the channel of the brand they came from.
 - **Pre-filters:** ROI still reads the `AUTOMATED_FORM_*` / `NEWSLETTER_*`
   / `DMARC_*` env vars; DowntownDry uses its profile config (no form
@@ -183,7 +191,9 @@ pre-filter config, signature, per-brand env prefix). Per brand:
   `notify@` local part (DD's real sender is plus-addressed:
   `notify+kjvf7p@web3forms.com`). eBikeLocal has no form or newsletter
   filter either (its contact form and shop-claim mail must reach Gemini);
-  only DMARC and bounce apply.
+  only DMARC and bounce apply. Yield to Freedom is the same.
+- **Must-reply mail (YTF):** newsletter problems and privacy requests get a card
+  whatever the model says (`mustReply` in the profile).
 - **Newsletter capture (DD):** a matched signup is parsed
   (`email : x` body line, page name from the subject suffix), upserted
   into `newsletter_subscribers` (unique per brand+email), and announced

@@ -26,6 +26,7 @@ import { parseNewsletterSignup } from '../mail/newsletter.js';
 import { postPlainMessage } from '../discord/rest.js';
 import { requireBrandEnv } from '../brands/env.js';
 import { DEFAULT_BRAND, type BrandProfile } from '../brands/index.js';
+import { applyMustReply } from '../brands/mustReply.js';
 import { getEnv } from '../env.js';
 import { resolveCityPage } from '../site/resolveCityPage.js';
 import { renderRecyclingHelp, greetingName } from '../mail/templates/recyclingHelp.js';
@@ -369,6 +370,7 @@ export async function processMessage(
   }
 
   summary.classifiedByGemini += 1;
+  classify = applyMustReply(brand, classify, `${msg.subject ?? ''}\n${snippet}`);
 
   // 4. Insert the row as pending, then apply routing.
   //
