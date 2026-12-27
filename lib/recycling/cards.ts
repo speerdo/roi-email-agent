@@ -47,41 +47,62 @@ const facts = (row: EmailQueueRow, info: RecyclingInfo): RequestFacts => ({
 const infoOf = (row: EmailQueueRow): RecyclingInfo =>
   isRecyclingInfo(row.locationHint) ? row.locationHint : parseRecyclingForm(row.bodySnippet ?? '');
 
-/** Move requests the old code skipped since LEGACY_CUTOFF into the queue,
- *  unless they have been answered in the meantime. */
-async function adoptLegacy(brand: BrandProfile, deps: RecyclingDeps): Promise<void> {
-  const rows = await deps.store.legacyRows(brand.id, LEGACY_CUTOFF);
-  if (rows.length === 0) return;
-  const inbox = await deps.mail.requests(LEGACY_CUTOFF);
-  for (const row of rows) {
-    const original = inbox.find((r) => r.messageId === row.messageId);
-    const text = original?.text ?? row.bodySnippet ?? '';
-    const info = parseRecyclingForm(text);
-    const to = replyRecipient({ replyTo: row.replyTo, fromAddr: row.fromAddr })?.to;
-    const answered = to ? await deps.mail.sentSince(to, row.receivedAt ?? row.createdAt) : false;
-    const skipReason = answered
-      ? 'recycling_form_answered'
-      : spamReason(info, text)
-        ? 'recycling_form_spam'
-        : null;
-    await deps.store.transition(row.id, { status: 'skipped' }, skipReason
-      ? { skipReason }
-      : {
-          status: 'awaiting_draft',
-          skipReason: null,
-          bodySnippet: formatRequest(info, row.bodySnippet ?? ''),
-          locationHint: info,
-        });
+/**
+ * Move requests the old code skipped since LEGACY_CUTOFF into the queue,
+ * unless they have been answered in the meantime. Returns how many are left for
+ * the next poll because something failed; they never hold up the other cards.
+ */
+async function adoptLegacy(brand: BrandProfile, deps: RecyclingDeps): Promise<number> {
+  let failed = 0;
+  try {
+    const rows = await deps.store.legacyRows(brand.id, LEGACY_CUTOFF);
+    if (rows.length === 0) return 0;
+    const inbox = await deps.mail.requests(LEGACY_CUTOFF);
+    for (const row of rows) {
+      try {
+        await adoptRow(row, inbox, deps);
+      } catch (err) {
+        failed++;
+        deps.onError('recycling-legacy', `uid=${row.imapUid}: ${(err as Error).message}`);
+      }
+    }
+  } catch (err) {
+    deps.onError('recycling-legacy', (err as Error).message);
+    return 1; // unknown how many: enough to keep the next poll from idling
   }
+  return failed;
+}
+
+async function adoptRow(row: EmailQueueRow, inbox: InboxRequest[], deps: RecyclingDeps): Promise<void> {
+  const original = inbox.find((r) => r.messageId === row.messageId);
+  const text = original?.text ?? row.bodySnippet ?? '';
+  const info = parseRecyclingForm(text);
+  const to = replyRecipient({ replyTo: row.replyTo, fromAddr: row.fromAddr })?.to;
+  // A failed Sent lookup throws: better a later card than a second answer.
+  const answered = to ? await deps.mail.sentSince(to, row.receivedAt ?? row.createdAt) : false;
+  const skipReason = answered
+    ? 'recycling_form_answered'
+    : spamReason(info, text)
+      ? 'recycling_form_spam'
+      : null;
+  await deps.store.transition(row.id, { status: 'skipped' }, skipReason
+    ? { skipReason }
+    : {
+        status: 'awaiting_draft',
+        shouldReply: true,
+        skipReason: null,
+        bodySnippet: formatRequest(info, row.bodySnippet ?? ''),
+        locationHint: info,
+      });
 }
 
 /** One pass for one brand. Returns how many requests still owe a card. */
 export async function runRecyclingCards(brand: BrandProfile, deps: RecyclingDeps): Promise<{ waiting: number }> {
   const now = deps.now ?? new Date();
-  await adoptLegacy(brand, deps);
+  const unadopted = await adoptLegacy(brand, deps);
 
   const open = await deps.store.openRows(brand.id);
-  if (open.length === 0) return { waiting: 0 };
+  if (open.length === 0) return { waiting: unadopted };
 
   // Drafts are read BEFORE requests, so every draft seen has its own request
   // in the request list and can't be handed to a lookalike.
@@ -100,7 +121,7 @@ export async function runRecyclingCards(brand: BrandProfile, deps: RecyclingDeps
   const rivals = new Map<string, RequestFacts>(open.map((r) => [r.messageId, facts(r, infoOf(r))]));
   for (const r of inbox) rivals.set(r.messageId, r);
 
-  let waiting = 0;
+  let waiting = unadopted;
   for (const row of open) {
     try {
       if (!(await cardFor(row, [...rivals.values()], drafts, deps, now))) waiting++;
@@ -153,7 +174,14 @@ async function cardFor(
       draftReply,
       locationHint: {
         ...info,
-        draft: draftReply ? 'matched' : !match ? 'unavailable' : match.status === 'none' ? 'missing' : 'uncertain',
+        // "Missing" only if Make wrote nothing that could be this answer.
+        draft: draftReply
+          ? 'matched'
+          : !match
+            ? 'unavailable'
+            : match.status === 'none' && !match.unclaimed
+              ? 'missing'
+              : 'uncertain',
         answered,
       } satisfies RecyclingInfo,
     };

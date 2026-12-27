@@ -97,10 +97,13 @@ export function imapMail(client: ImapFlow, brand: BrandProfile): RecyclingMail {
         // IMAP SINCE is by day; the exact time is checked below.
         const uids = await client.search({ to: address, since }, { uid: true });
         if (!Array.isArray(uids) || uids.length === 0) return false;
+        // Drain the fetch before deciding: leaving the loop early can stall
+        // the connection, and the whole poll with it.
+        const dates: unknown[] = [];
         for await (const m of client.fetch(uids.join(','), { uid: true, internalDate: true }, { uid: true })) {
-          if (m.internalDate instanceof Date && m.internalDate >= since) return true;
+          dates.push(m.internalDate);
         }
-        return false;
+        return dates.some((d) => d instanceof Date && d >= since);
       });
     },
   };

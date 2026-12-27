@@ -22,6 +22,8 @@ let errors: string[];
 let now: Date;
 let postError: Error | null;
 let draftsError: Error | null;
+let requestsError: Error | null;
+let sentError: string | null;
 
 const store: RecyclingStore = {
   legacyRows: async (_b, since) =>
@@ -48,8 +50,14 @@ const deps = (): RecyclingDeps => ({
       if (draftsError) throw draftsError;
       return drafts;
     },
-    requests: async () => inbox,
-    sentSince: async (to) => sent.includes(to),
+    requests: async () => {
+      if (requestsError) throw requestsError;
+      return inbox;
+    },
+    sentSince: async (to) => {
+      if (to === sentError) throw new Error('Sent lookup failed');
+      return sent.includes(to);
+    },
   },
   post: async (row) => {
     if (postError) throw postError;
@@ -81,7 +89,7 @@ const addDraft = (uid: number, first: string, town: string, m: number) =>
 
 beforeEach(() => {
   rows = []; inbox = []; drafts = []; sent = []; posted = []; errors = [];
-  now = min(1); postError = null; draftsError = null;
+  now = min(1); postError = null; draftsError = null; requestsError = null; sentError = null;
 });
 
 describe('runRecyclingCards', () => {
@@ -183,6 +191,30 @@ describe('runRecyclingCards', () => {
     expect(posted[0]?.locationHint).toMatchObject({ draft: 'unavailable' });
   });
 
+  it('never matches when the rival requests cannot be read', async () => {
+    addRequest('pat', 'Pat Example', 'Kyle', 0);
+    addDraft(1, 'Pat', 'Kyle', 0.2);
+    requestsError = new Error('INBOX search failed');
+    await run();
+    expect(posted).toHaveLength(0);
+    now = min(31);
+    await run();
+    expect(posted[0]?.draftReply).toBeNull();
+    expect(posted[0]?.locationHint).toMatchObject({ draft: 'unavailable' });
+  });
+
+  it('calls a stray draft uncertain, not missing, and only at 30 minutes', async () => {
+    addRequest('pat', 'Pat Example', 'Kyle', 0);
+    drafts.push({ uid: 1, date: min(0.2), text: 'Hi there,\n\nOptions in Kyle, TX 78640.' });
+    now = min(29);
+    await run();
+    expect(posted).toHaveLength(0);
+    now = min(31);
+    await run();
+    expect(posted[0]?.draftReply).toBeNull();
+    expect(posted[0]?.locationHint).toMatchObject({ draft: 'uncertain' });
+  });
+
   it('warns when Sent already has mail to the visitor', async () => {
     addRequest('pat', 'Pat Example', 'Kyle', 0);
     addDraft(1, 'Pat', 'Kyle', 0.2);
@@ -207,8 +239,41 @@ describe('requests the old code skipped', () => {
     await run();
     expect(posted.map((r) => r.id)).toEqual(['row-pat']);
     expect(fresh.draftReply).toContain('Hi Pat');
+    expect(fresh.shouldReply).toBe(true);
     expect(answered).toMatchObject({ status: 'skipped', skipReason: 'recycling_form_answered' });
     expect(old).toMatchObject({ status: 'skipped', skipReason: 'recycling_form_make_handled' });
+  });
+
+  it('leaves a row whose Sent lookup fails for later, and still cards the others', async () => {
+    const stuck = afterCutoff('lee', 'Lee Example');
+    addRequest('pat', 'Pat Example', 'Kyle', 0);
+    addDraft(1, 'Pat', 'Kyle', 0.2);
+    sentError = 'lee@example.com';
+    expect(await run()).toEqual({ waiting: 1 });
+    expect(posted.map((r) => r.id)).toEqual(['row-pat']);
+    expect(stuck).toMatchObject({ status: 'skipped', skipReason: 'recycling_form_make_handled' });
+    expect(errors).toEqual(['recycling-legacy: uid=1: Sent lookup failed']);
+
+    sentError = null;
+    now = min(60);
+    await run();
+    expect(posted.map((r) => r.id)).toEqual(['row-pat', 'row-lee']);
+  });
+
+  it('counts a left-over row as waiting even with nothing else open', async () => {
+    afterCutoff('lee', 'Lee Example');
+    sentError = 'lee@example.com';
+    expect(await run()).toEqual({ waiting: 1 });
+  });
+
+  it('still cards open rows when the whole legacy step fails', async () => {
+    afterCutoff('lee', 'Lee Example');
+    addRequest('pat', 'Pat Example', 'Kyle', 0);
+    requestsError = new Error('INBOX search failed');
+    now = min(31);
+    expect(await run()).toEqual({ waiting: 1 });
+    expect(posted.map((r) => r.id)).toEqual(['row-pat']);
+    expect(errors[0]).toBe('recycling-legacy: INBOX search failed');
   });
 
   it('records spam among them without a card', async () => {

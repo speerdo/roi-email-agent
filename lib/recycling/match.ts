@@ -29,7 +29,9 @@ export interface DraftFacts {
 export type DraftMatch =
   | { status: 'matched'; draft: DraftFacts }
   | { status: 'uncertain' }
-  | { status: 'none' };
+  /** `unclaimed`: a draft appeared in the window that fits no request at all
+   *  ("Hi there", "Mt." for "Mount"), so it may well be this one's. */
+  | { status: 'none'; unclaimed: boolean };
 
 export const STATE_CODES: Record<string, string> = {
   alabama: 'AL', alaska: 'AK', arizona: 'AZ', arkansas: 'AR', california: 'CA', colorado: 'CO',
@@ -56,9 +58,13 @@ function greeted(text: string): string | null {
   return m ? words(m[1] as string) : null;
 }
 
-export function draftFits(req: RequestFacts, draft: DraftFacts): boolean {
+function inWindow(req: RequestFacts, draft: DraftFacts): boolean {
   const age = draft.date.getTime() - req.receivedAt.getTime();
-  if (age < -CLOCK_SKEW_MS || age > DRAFT_WINDOW_MS) return false;
+  return age >= -CLOCK_SKEW_MS && age <= DRAFT_WINDOW_MS;
+}
+
+export function draftFits(req: RequestFacts, draft: DraftFacts): boolean {
+  if (!inWindow(req, draft)) return false;
 
   const hello = greeted(draft.text);
   const full = words(req.name);
@@ -83,7 +89,10 @@ export function draftFits(req: RequestFacts, draft: DraftFacts): boolean {
 export function matchDraft(target: RequestFacts, requests: RequestFacts[], drafts: DraftFacts[]): DraftMatch {
   const fits = drafts.filter((d) => draftFits(target, d));
   const [draft] = fits;
-  if (!draft) return { status: 'none' };
+  if (!draft) {
+    const unclaimed = drafts.some((d) => inWindow(target, d) && !requests.some((r) => draftFits(r, d)));
+    return { status: 'none', unclaimed };
+  }
   const rival = requests.some((r) => r.messageId !== target.messageId && draftFits(r, draft));
   return fits.length === 1 && !rival ? { status: 'matched', draft } : { status: 'uncertain' };
 }

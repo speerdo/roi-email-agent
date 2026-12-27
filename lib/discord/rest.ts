@@ -99,16 +99,6 @@ export function codeBlock(text: string, maxLen: number, emptyPlaceholder: string
   return `\`\`\`\n${body}\n\`\`\``;
 }
 
-// ---- Card build (pure helper, exported for tests) -------------------------
-
-/**
- * Build the Discord message payload (embed + action row) for a triage card.
- * Pure function: no network. The draft reply goes in the embed
- * `description` (4096-char cap) rather than a field (1024-char cap) so it
- * almost never truncates given how short the prompt asks drafts to be; the
- * original email snippet sits alongside it in a field so the reviewer can
- * judge alignment without leaving Discord.
- */
 // ---- Untrusted text outside code blocks -----------------------------------
 
 /** Break masked links ("[text](url)") and mention syntax in names, subjects
@@ -180,6 +170,16 @@ export function cardTitle(subject: string | null | undefined, prefix = ''): stri
   return truncatePlain(prefix ? `${prefix} ${base}` : base, MAX_EMBED_TITLE);
 }
 
+// ---- Card build (pure helper, exported for tests) -------------------------
+
+/**
+ * Build the Discord message payload (embed + action row) for a triage card.
+ * Pure function: no network. The draft reply goes in the embed
+ * `description` (4096-char cap) rather than a field (1024-char cap) so it
+ * almost never truncates given how short the prompt asks drafts to be; the
+ * original email snippet sits alongside it in a field so the reviewer can
+ * judge alignment without leaving Discord.
+ */
 export function buildCardPayload(row: CardRow, cardPrefix = ''): Record<string, unknown> {
   // Show the address an approved reply will actually go to. When Reply-To
   // differs from From (e.g. Web3Forms), this renders as

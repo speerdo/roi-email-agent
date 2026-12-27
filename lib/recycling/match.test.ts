@@ -72,6 +72,10 @@ describe('matchDraft: two requests close together never swap answers', () => {
     expect(uidFor(bev, [nina, bev], [ninaDraft])).toBe('none');
   });
 
+  it('is uncertain when two drafts fit one request', () => {
+    expect(uidFor(nina, [nina], [ninaDraft, draft(4, 'Nina', 'Wilson', 'NC', 40)])).toBe('uncertain');
+  });
+
   const twin = req('c', 'Nina Other', 'Wilson', 'North Carolina', 60);
 
   it('is uncertain for two same-name, same-town requests with one draft', () => {
@@ -83,6 +87,28 @@ describe('matchDraft: two requests close together never swap answers', () => {
     const drafts = [ninaDraft, draft(3, 'Nina', 'Wilson', 'NC', 75)];
     expect(uidFor(nina, [nina, twin], drafts)).toBe('uncertain');
     expect(uidFor(twin, [nina, twin], drafts)).toBe('uncertain');
+  });
+});
+
+describe('matchDraft: a draft that fits no request', () => {
+  const stray = (text: string, s = 20): DraftFacts => ({ uid: 9, date: at(s), text });
+  const mountAiry = req('m', 'Nina Example', 'Mount Airy', 'North Carolina');
+
+  it.each([
+    ['greets "Hi there"', nina, stray('Hi there,\n\nOptions near Wilson, NC 27896.')],
+    ['shortens the town', mountAiry, stray('Hi Nina,\n\nOptions near Mt. Airy, NC 27030.')],
+  ])('is reported as unclaimed when it %s', (_, target, d) => {
+    expect(matchDraft(target, [target], [d])).toEqual({ status: 'none', unclaimed: true });
+  });
+
+  it('is not unclaimed when it fits another request', () => {
+    const bev = req('b', 'Bev Example', 'Kyle', 'Texas', 5);
+    expect(matchDraft(nina, [nina, bev], [draft(2, 'Bev', 'Kyle', 'TX', 20)]))
+      .toEqual({ status: 'none', unclaimed: false });
+  });
+
+  it('is not unclaimed when written outside the window', () => {
+    expect(matchDraft(nina, [nina], [stray('Hi there,', 3600)])).toEqual({ status: 'none', unclaimed: false });
   });
 });
 
