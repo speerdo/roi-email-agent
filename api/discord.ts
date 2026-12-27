@@ -36,6 +36,7 @@ import { getBrandEnv } from '../lib/brands/env.js';
 import { needsListingFollowup, buildFollowupMessage } from '../lib/followup.js';
 import { extractListingRequest } from '../lib/gemini/index.js';
 import { runSendFlow } from '../lib/discord/sendFlow.js';
+import { isRecyclingInfo } from '../lib/recycling/form.js';
 import { getDiscordEnv } from '../types/env.js';
 
 // Disable body parsing — we need the raw body for Ed25519 verification.
@@ -222,6 +223,7 @@ function rowToCardRow(row: typeof emailQueue.$inferSelect): CardRow {
     bodySnippet: row.bodySnippet,
     receivedAt: row.receivedAt,
     routing: row.routingLabel,
+    recycling: isRecyclingInfo(row.locationHint) ? row.locationHint : null,
   };
 }
 
@@ -493,7 +495,8 @@ async function handleEdit(i: AnyInteraction, queueId: string, res: VercelRespons
               style: 2, // PARAGRAPH
               label: 'Draft reply (will be sent verbatim)',
               custom_id: 'draft_text',
-              value: truncated,
+              // A recycling card can have no draft; Discord rejects "".
+              ...(truncated ? { value: truncated } : {}),
               required: true,
               max_length: MAX_MODAL_VALUE,
             },
@@ -577,18 +580,7 @@ export async function doEditSubmitWork(queueId: string, i: AnyInteraction): Prom
     .set({ draftReply: draft, updatedAt: new Date() })
     .where(eq(emailQueue.id, queueId));
 
-  const cardRow: CardRow = {
-    id: row.id,
-    fromAddr: row.fromAddr,
-    fromName: row.fromName,
-    replyTo: row.replyTo,
-    subject: row.subject,
-    category: row.category,
-    draftReply: draft,
-    bodySnippet: row.bodySnippet,
-    receivedAt: row.receivedAt,
-    routing: row.routingLabel,
-  };
+  const cardRow: CardRow = { ...rowToCardRow(row), draftReply: draft };
 
   // Send the edited reply.
   try {

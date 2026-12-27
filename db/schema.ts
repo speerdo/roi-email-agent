@@ -14,8 +14,8 @@ import { pgTable, uuid, text, integer, boolean, timestamp, jsonb, index, uniqueI
 //   out_of_scope | other
 //   (recycling_help: a person asking where/how to recycle items, reply-worthy,
 //    composed from a deterministic city-page template — see SPEC §2.3.
-//    recycling_request: the Web3Forms city-page form, pre-filtered to
-//    Make.com-handled. The two are deliberately distinct.
+//    recycling_request: the Web3Forms city-page form, carded from Make's
+//    draft (lib/recycling/), no Gemini call. The two are deliberately distinct.
 //    bounce: MAILER-DAEMON / multipart/report delivery-status notifications,
 //    pre-filtered to skipped + read; surfaced via a weekly digest — §3.6.)
 // (kept as text rather than pg enums for v2 extendability — see plan §6)
@@ -38,6 +38,7 @@ export const emailQueue = pgTable('email_queue', {
   shouldReply: boolean('should_reply').default(false),
   draftReply: text('draft_reply'),
   // status values: pending | approved | rejected | sent | skipped | error
+  //   | awaiting_draft (REA-5: recycling request waiting for Make's draft)
   //   (plus 'sending' as a transient claim state for Approve idempotency —
   //   see api/discord.ts handleApprove conditional-write guard).
   status: text('status').default('pending'),

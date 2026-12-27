@@ -15,7 +15,11 @@ import {
 } from '../lib/poll/runner.js';
 import { readCursor, writeCursor, fetchMailboxStatus, canSkipPoll } from '../lib/poll/cursor.js';
 import { postCard, postPlainMessage } from '../lib/discord/rest.js';
-import { getBrand, tryGetBrand, syncKeyFor } from '../lib/brands/index.js';
+import { getBrand, tryGetBrand, syncKeyFor, DEFAULT_BRAND } from '../lib/brands/index.js';
+import { runRecyclingCards } from '../lib/recycling/cards.js';
+import { imapMail } from '../lib/recycling/mailbox.js';
+import { dbStore } from '../lib/recycling/store.js';
+import { isRecyclingInfo } from '../lib/recycling/form.js';
 import { getBrandEnv } from '../lib/brands/env.js';
 import { toJSON, toDiscordLine } from '../lib/logging.js';
 import {
@@ -224,6 +228,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   // already-persisted progress and leave last_uid stuck, forcing every
   // later run to re-walk the same already-handled messages via dedupe.
   let seenUids: number[] = [];
+  // REA-5: only ROI has the recycling form. Assume work is left until the card
+  // step says otherwise, so a failed run is never followed by the idle shortcut.
+  let cardsWaiting = brand.id === DEFAULT_BRAND.id;
   let uidValidity: number | null = null;
   try {
     // Poll the OWNING brand's mailbox: same host/port, brand credentials.
@@ -299,6 +306,36 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           recordError(summary, { stage: 'markseen', message: `markSeenBatch failed: ${e.message}` });
         }
       }
+
+      // REA-5: post cards for recycling requests, after the fetch lock is gone.
+      if (brand.id === DEFAULT_BRAND.id) {
+        try {
+          const { waiting } = await runRecyclingCards(brand, {
+            store: dbStore,
+            mail: imapMail(client, brand),
+            onError: (stage, message) => recordError(summary, { stage, message }),
+            post: async (row) => {
+              const posted = await postCard({
+                id: row.id,
+                fromAddr: row.fromAddr,
+                fromName: row.fromName,
+                replyTo: row.replyTo,
+                subject: row.subject,
+                category: row.category,
+                draftReply: row.draftReply,
+                bodySnippet: row.bodySnippet,
+                receivedAt: row.receivedAt,
+                routing: row.routingLabel,
+                recycling: isRecyclingInfo(row.locationHint) ? row.locationHint : null,
+              }, brand);
+              return posted.messageId;
+            },
+          });
+          cardsWaiting = waiting > 0;
+        } catch (err) {
+          recordError(summary, { stage: 'recycling', message: (err as Error).message });
+        }
+      }
     }, { user: brandEnv.emailUser, pass: brandEnv.emailPass });
   } catch (err) {
     const e = err as Error;
@@ -366,6 +403,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       lastUid: summary.lastUidAfter,
       uidValidity,
       alertActive,
+      cardsWaiting,
     });
   } else if (alertActive && cachedCursor && !cachedCursor.alertActive) {
     // The run failed before the mailbox opened (e.g. IMAP connect failed),

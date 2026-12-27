@@ -58,6 +58,11 @@ function isNoReplyAddress(addr: string): boolean {
   return NO_REPLY_LOCAL_PREFIXES.some((p) => local === p || local.startsWith(p));
 }
 
+/** The form relay's own addresses. A reply to one never reaches the visitor. */
+function isFormRelayAddress(addr: string): boolean {
+  return /@web3forms\.com$/i.test(addr);
+}
+
 function ownMailbox(): string {
   return (process.env.EMAIL_USER ?? '').toLowerCase();
 }
@@ -89,7 +94,7 @@ export function replyRecipient(input: RecipientInput): ResolvedRecipient | null 
     const lt = replyTo.toLowerCase();
     if (me && lt === me) {
       // Don't mail ourselves, even if Reply-To explicitly says so.
-    } else if (isNoReplyAddress(replyTo)) {
+    } else if (isNoReplyAddress(replyTo) || isFormRelayAddress(replyTo)) {
       // Reply-To was set to a noreply address — fall through to From rather
       // than sending into the void. (Some senders set Reply-To=noreply@ to
       // discourage replies; From may still be reachable.)
@@ -101,7 +106,7 @@ export function replyRecipient(input: RecipientInput): ResolvedRecipient | null 
   if (fromAddr) {
     const lf = fromAddr.toLowerCase();
     if (me && lf === me) return null;
-    if (isNoReplyAddress(fromAddr)) return null;
+    if (isNoReplyAddress(fromAddr) || isFormRelayAddress(fromAddr)) return null;
     return { to: fromAddr, source: 'from' };
   }
 

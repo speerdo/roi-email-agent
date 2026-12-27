@@ -32,6 +32,9 @@ export interface PollCursor {
   uidValidity: number;
   /** An error alert is open for this brand; a clean run must reach Neon to announce recovery. */
   alertActive: boolean;
+  /** REA-5: a recycling request still owes a card. Its draft lands in Drafts,
+   *  not INBOX, so the next run must not take the idle shortcut. */
+  cardsWaiting?: boolean;
 }
 
 export interface MailboxStatus {
@@ -39,7 +42,7 @@ export interface MailboxStatus {
   uidValidity: number;
 }
 
-const cacheKey = (syncKey: string) => `poll-cursor:${syncKey}`;
+const cacheKey = (syncKey: string) => `poll-cursor:v2:${syncKey}`;
 
 function isCursor(v: unknown): v is PollCursor {
   if (typeof v !== 'object' || v === null) return false;
@@ -95,7 +98,7 @@ export async function fetchMailboxStatus(
  * exists above the cursor (UIDNEXT is one past the highest UID ever issued).
  */
 export function canSkipPoll(cursor: PollCursor | null, status: MailboxStatus): boolean {
-  if (!cursor || cursor.alertActive) return false;
+  if (!cursor || cursor.alertActive || cursor.cardsWaiting) return false;
   if (cursor.uidValidity !== status.uidValidity) return false;
   return status.uidNext - 1 <= cursor.lastUid;
 }
