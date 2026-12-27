@@ -314,7 +314,7 @@ const EMAIL_ADDR = String.raw`[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)
 const EMAIL_RE = new RegExp(String.raw`(?<![A-Za-z0-9._%+-])${EMAIL_ADDR}`, 'g');
 const ENCODED_EMAIL_RE =
   /(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+-]+)(?:%2540|%40)([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/gi;
-const LINK_RE = /\b(?:https?:\/\/|www\.|mailto:)[^\s<>"'`]{1,4096}/gi;
+const LINK_RE = /\b(?:https?:\/\/|www\.|mailto:)[^\s<>"'`]+/gi;
 
 /**
  * Mask every email address: `jane.doe@example.com` -> `ja***@example.com`.
@@ -343,10 +343,12 @@ export function stripLinkQueries(input: string): string {
   });
 }
 
-// A code-shaped token: up to 10 characters, at least one digit, optionally
-// hyphenated or in space/dash-separated groups. Bounded lookaround + leading
-// boundary keep matching linear and prevent partial masks of longer runs.
-const CODE_TOKEN = String.raw`(?<![A-Za-z0-9-])(?=[A-Za-z0-9-]{1,10}(?![A-Za-z0-9-]))(?:\d{3}[ -]\d{3,4}|[A-Za-z]{2,4}[ -]\d{3,6}|(?=[A-Za-z0-9-]{0,10}\d)[A-Za-z0-9]{1,10}(?:-[A-Za-z0-9]{3,8})?)(?![A-Za-z0-9])`;
+// A code-shaped token: the whole hyphenated run (at least one digit), or two
+// groups split by one space. It is taken whole or not at all, so no tail leaks.
+// CODE_RE is anchored by its context word; CODE_TOKEN adds a leading boundary
+// for the patterns that start with the code.
+const CODE_BODY = String.raw`(?:\d{3} \d{3,4}|(?!(?:is|are) )[A-Za-z]{2,4} \d{3,6}|(?=[A-Za-z0-9-]{0,24}\d)[A-Za-z0-9]{1,20}(?:-[A-Za-z0-9]{1,20}){0,4})(?!-?[A-Za-z0-9])`;
+const CODE_TOKEN = String.raw`(?<![A-Za-z0-9-])${CODE_BODY}`;
 const CODE_NOUN = String.raw`(?:code|pin|passcode|otp)`;
 const CODE_WS = String.raw`[ \t]{1,16}`;
 // Verbs/nouns like verify, access, reset and security only count when a code
@@ -354,8 +356,8 @@ const CODE_WS = String.raw`[ \t]{1,16}`;
 const CODE_CONTEXT = String.raw`(?:\b(?:login|log[ -]?in|sign[ -]?in|verification|verify|security|one[ -]?time|authentication|auth|reset|confirmation|access|2fa|two[ -]?factor)${CODE_WS}${CODE_NOUN}\b|\b(?:confirmation|verification)${CODE_WS}number\b|\b${CODE_NOUN}\b)`;
 // Bounded, non-overlapping whitespace/punctuation groups: no adjacent \s*
 // runs, and allows "is:" / "is -" / "=" / "#" / "(" / "*" decorations.
-const CODE_SEP = String.raw`[ \t]{0,16}(?:(?:is|are)\b[ \t]{0,16})?(?:[:=#(*-]{1,3}[ \t]{0,16})?`;
-const CODE_RE = new RegExp(`(${CODE_CONTEXT})(${CODE_SEP})(${CODE_TOKEN})`, 'gi');
+const CODE_SEP = String.raw`[ \t]{0,16}(?:(?:is|are)\b[ \t]{0,16})?(?:[:=#(*-]{1,3}[ \t]{0,16}){0,2}`;
+const CODE_RE = new RegExp(`(${CODE_CONTEXT})(${CODE_SEP})(${CODE_BODY})`, 'gi');
 const CODE_FIRST_RE = new RegExp(
   `(${CODE_TOKEN})(${CODE_WS}is${CODE_WS}(?:your|the)${CODE_WS}(?:[A-Za-z0-9-]{1,64}${CODE_WS}){0,3}?${CODE_NOUN}\\b)`,
   'gi',
@@ -437,18 +439,18 @@ export function redactSecrets(input: string, secrets: readonly string[] = []): s
     if (encoded !== value) out = out.split(encoded).join('[redacted]');
   }
   out = out.replace(
-    /\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss):\/\/[^\s"'<>]{1,4096}/gi,
+    /\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss):\/\/[^\s"'<>]+/gi,
     '[redacted]',
   );
   // A URL login only counts before the first `/` of the host part: userinfo
   // cannot contain `/`, so `https://example.com/u/12:jane@example.com` is not
   // treated as credentials (the address is masked by maskEmails instead).
   out = out.replace(
-    /\b(?:https?|ftp|smtp|smtps|imap|imaps):\/\/[^\s"'<>/@:]{1,128}:[^\s"'<>/@]{0,128}@[^\s"'<>]{1,4096}/gi,
+    /\b(?:https?|ftp|smtp|smtps|imap|imaps):\/\/[^\s"'<>/@:]*:[^\s"'<>/@]*@[^\s"'<>]+/gi,
     '[redacted]',
   );
   out = out.replace(
-    /\b(?:password|passwd|pwd|pass|secret|api[_-]?key|token)[ \t]{0,16}[:=][ \t]{0,16}[^\s,;]{1,512}/gi,
+    /\b(?:password|passwd|pwd|pass|secret|api[_-]?key|token)[ \t]{0,16}[:=][ \t]{0,16}[^\s,;]+/gi,
     '[redacted]',
   );
   return out;

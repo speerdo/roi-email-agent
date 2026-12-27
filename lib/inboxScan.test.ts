@@ -212,7 +212,8 @@ describe('masking', () => {
     expect(maskText('1234567890 is your login code')).toBe('<code> is your login code');
     expect(maskText('your code is 123456789')).toBe('your code is <code>');
     expect(maskText('your code is 1234567890')).toBe('your code is <code>');
-    expect(maskText('12345678901 is your login code')).toBe('12345678901 is your login code');
+    // When the text calls it a code, hiding a long number is the safer mistake.
+    expect(maskText('12345678901 is your login code')).toBe('<code> is your login code');
     // The phone/address/ZIP cases still survive.
     expect(maskText('Please verify 217-555-0142 is our phone')).toBe(
       'Please verify 217-555-0142 is our phone',
@@ -220,6 +221,131 @@ describe('masking', () => {
     expect(maskText('123 Main St, Springfield, IL 62704')).toBe(
       '123 Main St, Springfield, IL 62704',
     );
+  });
+
+  it('masks the whole code in a generated grid of nouns, separators and contexts', () => {
+    const codes = [
+      '4821', '482913', '12345678', '123456789', '1234567890', '482 913', '482-913',
+      'AB12CD', 'ABC-1234', 'G-482913', 'ABCD-123456', 'ABC123-4567', '12345-67890',
+      'ABC 1234', 'A1B2-C3D4',
+    ];
+    const nouns = [
+      'code', 'PIN', 'passcode', 'OTP', 'login code', 'sign-in code',
+      'verification code', 'security code', 'one-time passcode', 'reset code',
+      'access code', 'confirmation number', '2FA code',
+    ];
+    const seps = [
+      ' ', ': ', ' is ', ' is: ', ' : ', ' - ', ' -', ': #', ' = ', ' (', ' **',
+      '-', '  ', ' are ', '\n\n', ':\n',
+    ];
+    const wrappers: Array<[string, string]> = [
+      ['Your ', ''],
+      ['Your ', '. Do not share it'],
+      ['', ' to sign in'],
+      ['Use ', ', then continue'],
+    ];
+    const leaks: string[] = [];
+    for (const code of codes) {
+      for (const noun of nouns) {
+        for (const sep of seps) {
+          for (const [before, after] of wrappers) {
+            const text = `${before}${noun}${sep}${code}${after}`;
+            const masked = maskText(text);
+            const parts = code.split(/[ -]/).filter((part) => /\d{3}/.test(part));
+            if (parts.some((part) => masked.includes(part))) {
+              leaks.push(`${JSON.stringify(text)} => ${JSON.stringify(masked)}`);
+            }
+          }
+        }
+      }
+    }
+    for (const code of codes) {
+      for (const noun of ['login code', 'verification code', 'Google verification code', 'PIN', 'one-time passcode']) {
+        for (const possessive of ['your', 'the']) {
+          const text = `${code} is ${possessive} ${noun}`;
+          const masked = maskText(text);
+          if (/\d{3}/.test(masked.replace('2FA', ''))) {
+            leaks.push(`${text} => ${masked}`);
+          }
+        }
+      }
+    }
+    expect(leaks).toEqual([]);
+  });
+
+  it('keeps phones, addresses, ZIP codes and shop or promo codes unchanged', () => {
+    const keep = [
+      'Please verify 217-555-0142 is our phone',
+      'Call (217) 555-0142',
+      'Phone: 217-555-0142',
+      '2175550142',
+      '217.555.0142',
+      'Can you verify 123 Main St is right',
+      'To confirm access 24 hours a day',
+      'ZIP code 62704',
+      'ZIP code: 62704',
+      'postal code 62704-1234',
+      'area code 217',
+      'area code (217) 555-0142',
+      '62704 is your ZIP code',
+      'Springfield, IL 62704',
+      'promo code SAVE20',
+      'store code 1234',
+      'We reset 2026 hours',
+      'security 555 0142',
+      '2414 NW 20th St, Miami, FL 33142',
+      'Hours Mon-Fri 9-5',
+      'Suite 200',
+      'barcode 12345',
+    ];
+    for (const text of keep) {
+      expect(maskText(text)).toBe(text);
+    }
+  });
+
+  it('masks the masking probe examples without leaking tails', () => {
+    const cases: Array<[string, string]> = [
+      ['code-482913', 'code-<code>'],
+      ['PIN-1234', 'PIN-<code>'],
+      ['Your code is -482913', 'Your code is -<code>'],
+      ['Your code is 12345-67890', 'Your code is <code>'],
+      ['Your code is 217-555-0142', 'Your code is <code>'],
+      ['Your code is 12345678901', 'Your code is <code>'],
+      ['code: #4821', 'code: #<code>'],
+      ['Verification code: ABCD-123456', 'Verification code: <code>'],
+      ['Your code is ABC123-4567', 'Your code is <code>'],
+    ];
+    for (const [input, expected] of cases) {
+      expect(maskText(input)).toBe(expected);
+    }
+    expect(maskText(`x https://example.com/reset?sig=${'a'.repeat(4500)}`)).toBe(
+      'x https://example.com/reset',
+    );
+    expect(maskText(`token=${'z'.repeat(700)}`)).toBe('[redacted]');
+    expect(maskText('https://:secret@example.com/path')).toBe('[redacted]');
+    expect(maskText(`https://user:${'p'.repeat(200)}@example.com/path`)).toBe('[redacted]');
+    expect(maskText('https://example.com/u/12:jane@example.com')).toBe(
+      'https://example.com/u/12:ja***@example.com',
+    );
+    expect(maskText(`postgres://u:p@h/${'q'.repeat(5000)}`)).toBe('[redacted]');
+  });
+
+  it("keeps Keel's hostile masking inputs under 250 ms each", () => {
+    const units = [
+      'code ', 'code', 'code-', 'code is ', 'code is : * ', 'a', '1', '1a-', 'a-',
+      'a@', '%40', '%40a.', 'http://a:', 'http://a', 'http://:', 'https://',
+      '1 is your a b c ', ':', '<', 'mailto:', 'Final-Recipient: ', 'token=',
+      'pass : ', 'use 1 ', '482 913 ', 'is 123 ', 'www.', '?',
+    ];
+    for (const unit of units) {
+      const full = unit.repeat(Math.ceil(50000 / unit.length));
+      for (const input of [full, full.slice(0, 7990), `${full.slice(0, 7990)}!`]) {
+        const started = performance.now();
+        maskText(input);
+        extractFailedAddress(input);
+        expect(performance.now() - started).toBeLessThan(250);
+      }
+    }
   });
 
   it('only redacts URL logins before the first slash of the host part', () => {
