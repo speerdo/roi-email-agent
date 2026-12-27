@@ -20,10 +20,12 @@ fetched.
 ```
 
 - `--state <file>` is required. It is the only file the tool writes.
-- `--since YYYY-MM-DD` applies to sections 4–7. Sections 1–3 always show the
-  full backlog. Default: the state file's `lastScan`, or the last 7 days when
-  there is none.
-- `--json` prints the same masked report as JSON.
+- `--since YYYY-MM-DD` applies to sections 4–6. Sections 1–3 always show the
+  full backlog, and pending eBikeLocal claims in section 7 ignore it too.
+  Default: the state file's `lastScan`, or the last 7 days when there is none.
+- `--json` prints the same masked report as JSON, including `checked` flags
+  and per-mailbox/folder check results so an unchecked source is distinct from
+  an empty one.
 - `--handled <key> [--note "…"]` marks one item done. It makes no network,
   database or mailbox calls; it only updates the state file.
 
@@ -50,16 +52,20 @@ No Gemini, SMTP, Discord or other credentials are used.
 3. **Failed** — `error` rows, and `sending` rows stuck for over 30 minutes,
    with a shortened reason.
 4. **Skipped, worth a look** — `spam` and other `skipped` rows, excluding
-   newsletter, DMARC, bounce and `recycling_request` noise. For no-reply and
-   social senders only sender and subject are shown, never the body.
+   newsletter, DMARC, bounce and `recycling_request` noise. The `--since`
+   cutoff compares the later of `received_at` and `created_at`. For no-reply
+   and social senders only sender and subject are shown, never the body.
 5. **Bounced replies** — `bounce` rows, matched to the reply we sent when the
-   failed address can be found in the bounce text.
+   failed address can be found in the bounce text. The cutoff also uses the
+   later of `received_at` and `created_at`.
 6. **In the mailbox but not in the queue** — INBOX headers whose `Message-ID`
    is not in `email_queue`, plus headers from Drafts and Spam. Headers only;
-   bodies are never fetched.
-7. **eBikeLocal shop claims** — `shop_claims` with `status='pending'` (and
-   `submitted_at` since the cutoff), showing `id, shop_id, claimant_role,
-   message, status, submitted_at`. Prints "not checked" when
+   bodies are never fetched. Drafts show the masked `To` address. An unchecked
+   mailbox or a missing Drafts/Spam folder is named as `not checked` (and
+   reported as `COULD NOT CHECK`), never shown as `(none)`.
+7. **eBikeLocal shop claims** — all `shop_claims` with `status='pending'`
+   (pending claims ignore `--since`), showing `key, id, shop_id,
+   claimant_role, message, status, submitted_at`. Prints "not checked" when
    `EBL_DATABASE_URL` is unset.
 
 ## Masking
@@ -94,5 +100,7 @@ tool stops with a clear message and refuses to overwrite it.
 - `2` — at least one source failed. The report prints
   `COULD NOT CHECK <source>` (and still shows every source that succeeded),
   the last-scan time is left unchanged, and the run is clearly marked
-  incomplete.
+  incomplete. Sections 1–5 print `not checked` when the queue database failed;
+  section 6 names each mailbox/folder that was not checked (including a
+  missing Drafts or Spam folder).
 - `1` — bad arguments, damaged state file, or a fatal write error.

@@ -178,15 +178,16 @@ interface RawClaimRow {
   submitted_at: Date | string | null;
 }
 
-async function readShopClaims(since: Date): Promise<ShopClaimRow[]> {
+async function readShopClaims(): Promise<ShopClaimRow[]> {
   const url = process.env.EBL_DATABASE_URL;
   if (!url) throw new Error('EBL_DATABASE_URL is not set');
   const sql = neon(url);
+  // Pending claims ignore --since: an open claim must not disappear after a day.
   const results = await sql.transaction(
     [
       sql`SELECT id, shop_id, claimant_role, message, status, submitted_at
           FROM shop_claims
-          WHERE status = 'pending' AND submitted_at >= ${since.toISOString()}::timestamptz
+          WHERE status = 'pending'
           ORDER BY submitted_at DESC`,
     ],
     { readOnly: true },
@@ -215,7 +216,7 @@ async function readMailboxHeaders(
   host: string,
   port: number,
   since: Date,
-): Promise<MailboxHeader[]> {
+): Promise<{ headers: MailboxHeader[]; missingFolders: string[] }> {
   const client = new ImapFlow({
     host,
     port,
@@ -248,9 +249,14 @@ async function readMailboxHeaders(
     };
 
     const headers: MailboxHeader[] = [];
+    const missingFolders: string[] = [];
     for (const folder of ['INBOX', 'Drafts', 'Spam'] as const) {
       const path = folderPath(folder);
-      if (!path) continue; // no such folder on this mailbox
+      if (!path) {
+        // Missing Drafts/Spam must surface as COULD NOT CHECK, not silently vanish.
+        if (folder !== 'INBOX') missingFolders.push(folder);
+        continue;
+      }
       const lock = await client.getMailboxLock(path, { readOnly: true });
       try {
         const found = await client.search({ since }, { uid: true });
@@ -270,6 +276,7 @@ async function readMailboxHeaders(
           )) {
             const env = msg.envelope;
             const from = env?.from?.[0];
+            const to = env?.to?.[0];
             const date =
               toDate(msg.internalDate) ?? toDate(env?.date) ?? null;
             headers.push({
@@ -279,6 +286,8 @@ async function readMailboxHeaders(
               messageId: env?.messageId ?? null,
               fromName: from?.name ?? null,
               fromAddr: from?.address ?? null,
+              toName: to?.name ?? null,
+              toAddr: to?.address ?? null,
               subject: env?.subject ?? null,
               receivedAt: date,
             });
@@ -288,7 +297,7 @@ async function readMailboxHeaders(
         lock.release();
       }
     }
-    return headers;
+    return { headers, missingFolders };
   } finally {
     try {
       await client.logout();
@@ -344,7 +353,7 @@ async function runScan(args: CliArgs): Promise<number> {
         if (!Number.isInteger(port) || port <= 0) throw new Error('EMAIL_IMAP_PORT is not valid');
         return readMailboxHeaders(brand, creds, host, port, since);
       },
-      readClaims: claimsConfigured ? () => readShopClaims(since) : null,
+      readClaims: claimsConfigured ? () => readShopClaims() : null,
     },
   });
 

@@ -48,8 +48,18 @@ export interface MailboxHeader {
   messageId: string | null;
   fromName: string | null;
   fromAddr: string | null;
+  /** Envelope To recipient (shown for Drafts, where From is often absent). */
+  toName?: string | null;
+  toAddr?: string | null;
   subject: string | null;
   receivedAt: Date | string | null;
+}
+
+/** What a brand mailbox reader returns. Missing folders are reported, not hidden. */
+export interface MailboxReadResult {
+  headers: MailboxHeader[];
+  /** Folder labels (e.g. 'Drafts', 'Spam') not present in this mailbox. */
+  missingFolders?: string[];
 }
 
 /** Pending row from eBikeLocal's shop_claims table. */
@@ -288,18 +298,25 @@ export function resolveSince(
 // ---- Masking / redaction --------------------------------------------------
 
 const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g;
+const ENCODED_EMAIL_RE = /([A-Za-z0-9._%+-]+)(?:%2540|%40)([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/gi;
 const LINK_RE = /\b(?:https?:\/\/|www\.|mailto:)[^\s<>"'`]+/gi;
 
-/** Mask every email address: `jane.doe@example.com` -> `ja***@example.com`. */
+/**
+ * Mask every email address: `jane.doe@example.com` -> `ja***@example.com`.
+ * Also handles URL-encoded `%40` addresses (and double-encoded `%2540`) that
+ * appear in links.
+ */
 export function maskEmails(input: string): string {
   if (!input) return '';
-  return input.replace(EMAIL_RE, (match) => {
-    const at = match.lastIndexOf('@');
-    if (at <= 0) return match;
-    const local = match.slice(0, at);
-    const domain = match.slice(at + 1);
-    return `${local.slice(0, Math.min(2, local.length))}***@${domain}`;
-  });
+  const mask = (local: string, domain: string): string =>
+    `${local.slice(0, Math.min(2, local.length))}***@${domain}`;
+  return input
+    .replace(EMAIL_RE, (match) => {
+      const at = match.lastIndexOf('@');
+      if (at <= 0) return match;
+      return mask(match.slice(0, at), match.slice(at + 1));
+    })
+    .replace(ENCODED_EMAIL_RE, (_match, local: string, domain: string) => mask(local, domain));
 }
 
 /** Drop query strings (and fragments after `?`) from http(s)/www/mailto links. */
@@ -311,19 +328,29 @@ export function stripLinkQueries(input: string): string {
   });
 }
 
-// A code-shaped token: at least one digit, 3-8 alphanumerics (optionally
-// hyphenated) or three-digit groups separated by a space/dash.
+// A code-shaped token: at least one digit, 1-8 alphanumerics (optionally
+// hyphenated) or separated digit groups.
 const CODE_TOKEN = String.raw`(?:\d{3}[ -]\d{3,4}|[A-Za-z]{2,4}[ -]\d{3,6}|(?=[A-Za-z0-9-]*\d)[A-Za-z0-9]{1,8}(?:-[A-Za-z0-9]{3,8})?)(?![A-Za-z0-9])`;
-const CODE_CONTEXT = String.raw`(?:\b(?:login|log[ -]?in|sign[ -]?in|verification|verify|security|one[ -]?time|authentication|auth|reset|passcode|otp|2fa|two[ -]?factor|access)\s+(?:(?:code|pin|number)\b)?|\bconfirmation\s+(?:code|number)\b|\b(?:code|pin|otp)\b)`;
+const CODE_NOUN = String.raw`(?:code|pin|passcode|otp)`;
+// Verbs/nouns like verify, access, reset and security only count when a code
+// noun sits beside them ("verify code 1234", NOT "verify 217-555-0142").
+const CODE_CONTEXT = String.raw`(?:\b(?:login|log[ -]?in|sign[ -]?in|verification|verify|security|one[ -]?time|authentication|auth|reset|confirmation|access|2fa|two[ -]?factor)\s+${CODE_NOUN}\b|\b(?:confirmation|verification)\s+number\b|\b${CODE_NOUN}\b)`;
 const CODE_RE = new RegExp(`(${CODE_CONTEXT})(\\s*(?:is|are)?\\s*[:#-]?\\s*)(${CODE_TOKEN})`, 'gi');
-const BARE_CODE_CONTEXT_RE = /^(?:code|pin|otp)$/i;
+const CODE_FIRST_RE = new RegExp(
+  `(${CODE_TOKEN})(\\s+is\\s+(?:your|the)\\s+(?:[A-Za-z0-9-]+\\s+){0,3}?${CODE_NOUN}\\b)`,
+  'gi',
+);
+const BARE_CODE_CONTEXT_RE = /^(?:code|pin|passcode|otp)$/i;
 const NON_CODE_PRECEDER_RE =
   /(?:^|[^A-Za-z])(?:zip|postal|area|shop|store|promo|coupon|discount|country|dial(?:ing)?|phone|address|business)\s+$/i;
+const NON_CODE_PHRASE_RE =
+  /(?:zip|postal|area|shop|store|promo|coupon|discount|country|dial(?:ing)?|phone|address|business)\s+(?:code|pin|passcode|otp)\b/i;
 
 /**
  * Replace login / verification codes with `<code>`. Only code-shaped tokens in
- * a code context are replaced, and ZIP/postal/area/shop/promo "code" phrases
- * are skipped so phone numbers, addresses and ZIP codes stay readable.
+ * a code context are replaced (a code noun must be present), and ZIP/postal/
+ * area/shop/promo "code" phrases are skipped so phone numbers, addresses and
+ * ZIP codes stay readable.
  */
 export function maskLoginCodes(input: string): string {
   if (!input) return '';
@@ -337,12 +364,17 @@ export function maskLoginCodes(input: string): string {
       return `${context}${sep}<code>`;
     },
   );
+  // "482913 is your login code" / "G-482913 is your Google verification code"
+  // — code first, noun after.
+  const codeFirst = replaced.replace(CODE_FIRST_RE, (match: string, _token: string, rest: string) =>
+    NON_CODE_PHRASE_RE.test(match) ? match : `<code>${rest}`,
+  );
   // "Enter 482 913 to sign in" / "Type ABC-1234 to verify" — code first, verb after.
   const enterRe = new RegExp(
-    `(\\b(?:enter|type|paste)\\s+)(${CODE_TOKEN})(\\s+(?:to\\s+)?(?:(?:sign|log)[ -]?in|verify)\\b)`,
+    `(\\b(?:enter|type|paste|use)\\s+)(${CODE_TOKEN})(\\s+(?:to\\s+)?(?:(?:sign|log)[ -]?in|verify)\\b)`,
     'gi',
   );
-  return replaced.replace(enterRe, (_match, lead: string, _code: string, trail: string) => `${lead}<code>${trail}`);
+  return codeFirst.replace(enterRe, (_match, lead: string, _code: string, trail: string) => `${lead}<code>${trail}`);
 }
 
 /** Remove secrets, connection strings and credential-like assignments. */
@@ -408,7 +440,15 @@ function cleanField(
 }
 
 export function errorMessage(err: unknown): string {
-  if (err instanceof Error) return err.message;
+  if (err instanceof Error) {
+    const base = err.message || err.name || 'Error';
+    const responseText = (err as Error & { responseText?: unknown }).responseText;
+    if (typeof responseText === 'string') {
+      const extra = responseText.replace(/\s+/g, ' ').trim();
+      if (extra && !base.includes(extra)) return `${base}: ${extra}`;
+    }
+    return base;
+  }
   return String(err);
 }
 
@@ -627,10 +667,13 @@ export interface MailboxItem {
   receivedAt: string | null;
   fromName: string;
   fromAddr: string;
+  toName: string;
+  toAddr: string;
   subject: string;
 }
 
 export interface ClaimDisplayRow {
+  key: string;
   id: string;
   shop_id: string;
   claimant_role: string | null;
@@ -639,16 +682,38 @@ export interface ClaimDisplayRow {
   submitted_at: string | null;
 }
 
+export interface MailboxCheck {
+  brand: string;
+  folder: 'INBOX' | 'Drafts' | 'Spam';
+  checked: boolean;
+  error: string | null;
+}
+
+export interface RawMailboxCheck {
+  brand: string;
+  folder: 'INBOX' | 'Drafts' | 'Spam';
+  checked: boolean;
+  error?: string | null;
+}
+
 export interface MailboxSection {
   queueChecked: boolean;
   inboxNotQueued: MailboxItem[];
   drafts: MailboxItem[];
   spam: MailboxItem[];
+  /** Per brand and folder: whether it was actually checked (JSON-safe). */
+  checks: MailboxCheck[];
 }
 
 export type EbikeLocalClaimsSection =
   | { checked: false; configured: boolean }
   | { checked: true; rows: ClaimDisplayRow[] };
+
+/** A report section that distinguishes "empty" from "source not checked". */
+export interface SectionResult<T> {
+  checked: boolean;
+  items: T[];
+}
 
 export interface ScanReport {
   generatedAt: string;
@@ -659,11 +724,11 @@ export interface ScanReport {
   /** Ready-to-print failure lines, also present in --json output. */
   notices: string[];
   sections: {
-    directoryUpdates: DirectoryUpdateItem[];
-    waiting: WaitingItem[];
-    failed: FailedItem[];
-    skipped: SkippedItem[];
-    bounces: BounceItem[];
+    directoryUpdates: SectionResult<DirectoryUpdateItem>;
+    waiting: SectionResult<WaitingItem>;
+    failed: SectionResult<FailedItem>;
+    skipped: SectionResult<SkippedItem>;
+    bounces: SectionResult<BounceItem>;
     mailbox: MailboxSection;
     ebikeLocalClaims: EbikeLocalClaimsSection;
   };
@@ -680,14 +745,17 @@ export interface BuildReportInput {
   claimsConfigured?: boolean;
   state: InboxScanState;
   failures: SourceFailure[];
-  /** False when the queue database failed: skip INBOX-vs-queue comparison. */
+  /** False when the queue database failed: sections 1-5 say "not checked". */
   queueChecked?: boolean;
+  /** Per brand/folder check outcomes. When omitted, every folder is assumed checked. */
+  mailboxChecks?: RawMailboxCheck[];
   secrets?: readonly string[];
 }
 
 const HOUR_MS = 60 * 60 * 1000;
 const WAITING_LIMIT_MS = 48 * HOUR_MS;
 const SENDING_LIMIT_MS = 30 * 60 * 1000;
+const FOLDER_NOT_FOUND = 'folder not found in mailbox';
 
 const NOISE_CATEGORIES: ReadonlySet<string> = new Set([
   'newsletter',
@@ -705,6 +773,14 @@ const NOISE_SKIP_REASONS: ReadonlySet<string> = new Set([
 
 function queueRowTime(row: QueueRow): Date | null {
   return toDate(row.receivedAt) ?? toDate(row.createdAt) ?? toDate(row.updatedAt);
+}
+
+/** For --since cutoffs (sections 4-5): the later of received_at and created_at. */
+function queueCutoffTime(row: QueueRow): Date | null {
+  const received = toDate(row.receivedAt);
+  const created = toDate(row.createdAt);
+  if (received && created) return received.getTime() >= created.getTime() ? received : created;
+  return received ?? created;
 }
 
 function isoOrNull(value: Date | string | null | undefined): string | null {
@@ -781,6 +857,8 @@ export function buildReport(input: BuildReportInput): ScanReport {
       const promise = promiseRaw ? cleanField(promiseRaw, secrets, 300) : null;
       const reason: DirectoryUpdateItem['reason'] =
         byCategory && promise ? 'category+promise' : byCategory ? 'category' : 'promise';
+      // Corrections put hours/brands at the end of the email: keep 1,200 chars.
+      const longBody = cleanField(row.bodySnippet, secrets, 1200);
       directoryUpdates.push({
         key,
         brand,
@@ -791,7 +869,7 @@ export function buildReport(input: BuildReportInput): ScanReport {
         fromAddr,
         subject,
         promise,
-        body,
+        body: longBody,
         reason,
       });
       continue;
@@ -851,7 +929,8 @@ export function buildReport(input: BuildReportInput): ScanReport {
     // rows are stored as status='skipped', skip_reason='bounce' but are
     // deliberately excluded from "skipped, worth a look".
     if (category === 'bounce' || row.skipReason === 'bounce') {
-      if (!receivedAt || receivedAt.getTime() < since.getTime()) continue;
+      const bounceCutoff = queueCutoffTime(row);
+      if (!bounceCutoff || bounceCutoff.getTime() < since.getTime()) continue;
       const failedRaw = extractFailedAddress(row.bodySnippet);
       let matchedReply: BounceMatchedReply | null = null;
       if (failedRaw) {
@@ -892,7 +971,8 @@ export function buildReport(input: BuildReportInput): ScanReport {
     // recycling_request noise. No-reply and social senders lose the body.
     if (status === 'skipped') {
       if (isSkippedNoise(row)) continue;
-      if (!receivedAt || receivedAt.getTime() < since.getTime()) continue;
+      const skippedCutoff = queueCutoffTime(row);
+      if (!skippedCutoff || skippedCutoff.getTime() < since.getTime()) continue;
       const headerOnly = isNoReplyOrSocial(row.fromAddr);
       skipped.push({
         key,
@@ -931,6 +1011,8 @@ export function buildReport(input: BuildReportInput): ScanReport {
       receivedAt: when ? when.toISOString() : null,
       fromName: cleanField(h.fromName, secrets, 80),
       fromAddr: cleanField(h.fromAddr, secrets, 120),
+      toName: cleanField(h.toName, secrets, 80),
+      toAddr: cleanField(h.toAddr, secrets, 120),
       subject: cleanField(h.subject, secrets, 180),
     };
     if (folder === 'inbox') {
@@ -958,7 +1040,8 @@ export function buildReport(input: BuildReportInput): ScanReport {
   drafts.sort(byTimeDesc);
   spam.sort(byTimeDesc);
 
-  // 7. eBikeLocal shop claims with status='pending' (since-scoped).
+  // 7. eBikeLocal shop claims with status='pending'. Pending claims ignore
+  // --since so an open claim never disappears after a day.
   let ebikeLocalClaims: EbikeLocalClaimsSection;
   if (input.claims === null) {
     ebikeLocalClaims = { checked: false, configured: input.claimsConfigured ?? false };
@@ -969,10 +1052,10 @@ export function buildReport(input: BuildReportInput): ScanReport {
       if (!claim) continue;
       if (claim.status !== 'pending') continue;
       const when = toDate(claim.submitted_at);
-      if (when && when.getTime() < since.getTime()) continue;
       const key = claimKeys[i] ?? '';
       if (isHandled(key)) continue;
       rows.push({
+        key,
         id: claim.id,
         shop_id: claim.shop_id,
         claimant_role: claim.claimant_role
@@ -994,6 +1077,12 @@ export function buildReport(input: BuildReportInput): ScanReport {
   const notices = failures.map(
     (f) => `COULD NOT CHECK ${f.source}${f.error ? `: ${f.error}` : ''}`,
   );
+  const checks: MailboxCheck[] = (input.mailboxChecks ?? []).map((c) => ({
+    brand: c.brand,
+    folder: c.folder,
+    checked: c.checked,
+    error: c.checked ? null : sanitizeErrorText(c.error ?? 'not checked', secrets, 160),
+  }));
 
   return {
     generatedAt: now.toISOString(),
@@ -1003,12 +1092,12 @@ export function buildReport(input: BuildReportInput): ScanReport {
     failures,
     notices,
     sections: {
-      directoryUpdates,
-      waiting,
-      failed,
-      skipped,
-      bounces,
-      mailbox: { queueChecked, inboxNotQueued, drafts, spam },
+      directoryUpdates: { checked: queueChecked, items: directoryUpdates },
+      waiting: { checked: queueChecked, items: waiting },
+      failed: { checked: queueChecked, items: failed },
+      skipped: { checked: queueChecked, items: skipped },
+      bounces: { checked: queueChecked, items: bounces },
+      mailbox: { queueChecked, inboxNotQueued, drafts, spam, checks },
       ebikeLocalClaims,
     },
   };
@@ -1019,7 +1108,7 @@ export function buildReport(input: BuildReportInput): ScanReport {
 export interface ScanReaders {
   brands: readonly BrandProfile[];
   readQueue: () => Promise<QueueRow[]>;
-  readMailbox: (brand: BrandProfile) => Promise<MailboxHeader[]>;
+  readMailbox: (brand: BrandProfile) => Promise<MailboxReadResult | MailboxHeader[]>;
   /** null when EBL_DATABASE_URL is not set (claims "not checked"). */
   readClaims: (() => Promise<ShopClaimRow[]>) | null;
 }
@@ -1049,12 +1138,28 @@ export async function collectInboxScan(input: CollectScanInput): Promise<ScanRep
   }
 
   const mailboxHeaders: MailboxHeader[] = [];
+  const mailboxChecks: RawMailboxCheck[] = [];
+  const FOLDERS: readonly ('INBOX' | 'Drafts' | 'Spam')[] = ['INBOX', 'Drafts', 'Spam'];
   for (const brand of input.readers.brands) {
     try {
-      const headers = await input.readers.readMailbox(brand);
+      const result = await input.readers.readMailbox(brand);
+      const headers = Array.isArray(result) ? result : result.headers;
+      const missingFolders = Array.isArray(result) ? [] : (result.missingFolders ?? []);
       mailboxHeaders.push(...headers);
+      for (const folder of FOLDERS) {
+        if (folder !== 'INBOX' && missingFolders.includes(folder)) {
+          mailboxChecks.push({ brand: brand.id, folder, checked: false, error: FOLDER_NOT_FOUND });
+          failures.push({ source: `${brand.id} ${folder} folder`, error: FOLDER_NOT_FOUND });
+        } else {
+          mailboxChecks.push({ brand: brand.id, folder, checked: true });
+        }
+      }
     } catch (err) {
-      failures.push({ source: `${brand.id} mailbox`, error: errorMessage(err) });
+      const message = errorMessage(err);
+      failures.push({ source: `${brand.id} mailbox`, error: message });
+      for (const folder of FOLDERS) {
+        mailboxChecks.push({ brand: brand.id, folder, checked: false, error: message });
+      }
     }
   }
 
@@ -1078,6 +1183,7 @@ export async function collectInboxScan(input: CollectScanInput): Promise<ScanRep
     state: input.state,
     failures,
     queueChecked,
+    mailboxChecks,
     secrets: input.secrets,
   });
 }
@@ -1124,11 +1230,18 @@ export function formatReportText(report: ScanReport): string {
   }
 
   const s = report.sections;
+  const queueUnavailable = '  not checked (queue database unavailable)';
 
   // 1
-  lines.push('', `1. Directory updates still open (${s.directoryUpdates.length})`);
-  if (s.directoryUpdates.length === 0) lines.push('  (none)');
-  for (const item of s.directoryUpdates) {
+  lines.push(
+    '',
+    s.directoryUpdates.checked
+      ? `1. Directory updates still open (${s.directoryUpdates.items.length})`
+      : '1. Directory updates still open (not checked)',
+  );
+  if (!s.directoryUpdates.checked) lines.push(queueUnavailable);
+  else if (s.directoryUpdates.items.length === 0) lines.push('  (none)');
+  for (const item of s.directoryUpdates.items) {
     lines.push(
       `- [${item.key}] ${item.brand} · ${item.status} · ${item.category ?? 'no category'} · ${formatWhen(item.receivedAt)}`,
     );
@@ -1139,9 +1252,15 @@ export function formatReportText(report: ScanReport): string {
   }
 
   // 2
-  lines.push('', `2. Waiting for a button (${s.waiting.length})`);
-  if (s.waiting.length === 0) lines.push('  (none)');
-  for (const item of s.waiting) {
+  lines.push(
+    '',
+    s.waiting.checked
+      ? `2. Waiting for a button (${s.waiting.items.length})`
+      : '2. Waiting for a button (not checked)',
+  );
+  if (!s.waiting.checked) lines.push(queueUnavailable);
+  else if (s.waiting.items.length === 0) lines.push('  (none)');
+  for (const item of s.waiting.items) {
     lines.push(
       `- [${item.key}] ${item.brand} · pending ${item.hoursWaiting}h · ${item.category ?? 'no category'} · ${formatWhen(item.receivedAt)}`,
     );
@@ -1151,9 +1270,13 @@ export function formatReportText(report: ScanReport): string {
   }
 
   // 3
-  lines.push('', `3. Failed (${s.failed.length})`);
-  if (s.failed.length === 0) lines.push('  (none)');
-  for (const item of s.failed) {
+  lines.push(
+    '',
+    s.failed.checked ? `3. Failed (${s.failed.items.length})` : '3. Failed (not checked)',
+  );
+  if (!s.failed.checked) lines.push(queueUnavailable);
+  else if (s.failed.items.length === 0) lines.push('  (none)');
+  for (const item of s.failed.items) {
     lines.push(
       `- [${item.key}] ${item.brand} · ${item.status} · ${item.category ?? 'no category'} · ${formatWhen(item.receivedAt)}`,
     );
@@ -1163,9 +1286,15 @@ export function formatReportText(report: ScanReport): string {
   }
 
   // 4
-  lines.push('', `4. Skipped, worth a look (${s.skipped.length})`);
-  if (s.skipped.length === 0) lines.push('  (none)');
-  for (const item of s.skipped) {
+  lines.push(
+    '',
+    s.skipped.checked
+      ? `4. Skipped, worth a look (${s.skipped.items.length})`
+      : '4. Skipped, worth a look (not checked)',
+  );
+  if (!s.skipped.checked) lines.push(queueUnavailable);
+  else if (s.skipped.items.length === 0) lines.push('  (none)');
+  for (const item of s.skipped.items) {
     lines.push(
       `- [${item.key}] ${item.brand} · skipped (${item.skipReason ?? item.category ?? 'unknown'}) · ${item.category ?? 'no category'} · ${formatWhen(item.receivedAt)}`,
     );
@@ -1175,9 +1304,13 @@ export function formatReportText(report: ScanReport): string {
   }
 
   // 5
-  lines.push('', `5. Bounced replies (${s.bounces.length})`);
-  if (s.bounces.length === 0) lines.push('  (none)');
-  for (const item of s.bounces) {
+  lines.push(
+    '',
+    s.bounces.checked ? `5. Bounced replies (${s.bounces.items.length})` : '5. Bounced replies (not checked)',
+  );
+  if (!s.bounces.checked) lines.push(queueUnavailable);
+  else if (s.bounces.items.length === 0) lines.push('  (none)');
+  for (const item of s.bounces.items) {
     lines.push(`- [${item.key}] ${item.brand} · bounce · ${formatWhen(item.receivedAt)}`);
     lines.push(`  From: ${fromLine(item.fromName, item.fromAddr)}`);
     lines.push(`  Subject: ${item.subject || '(no subject)'}`);
@@ -1200,20 +1333,42 @@ export function formatReportText(report: ScanReport): string {
   const mailboxTotal = mb.inboxNotQueued.length + mb.drafts.length + mb.spam.length;
   lines.push('', `6. In the mailbox but not in the queue (${mailboxTotal})`);
   const mailboxLine = (item: MailboxItem): void => {
+    const who =
+      item.folder.toLowerCase() === 'drafts' && (item.toAddr || item.toName)
+        ? `To: ${fromLine(item.toName, item.toAddr)}`
+        : fromLine(item.fromName, item.fromAddr);
     lines.push(
-      `  - [${item.key}] ${item.brand} ${item.folder} · ${formatWhen(item.receivedAt)} · ${fromLine(item.fromName, item.fromAddr)} · ${item.subject || '(no subject)'}`,
+      `  - [${item.key}] ${item.brand} ${item.folder} · ${formatWhen(item.receivedAt)} · ${who} · ${item.subject || '(no subject)'}`,
     );
   };
+  const uncheckedIn = (folder: 'INBOX' | 'Drafts' | 'Spam'): MailboxCheck[] =>
+    mb.checks.filter((c) => c.folder === folder && !c.checked);
+  const uncheckedLabel = (c: MailboxCheck): string =>
+    c.error === FOLDER_NOT_FOUND ? `${c.brand} ${c.folder} folder` : `${c.brand} mailbox`;
+  const printUnchecked = (checks: MailboxCheck[]): void => {
+    for (const c of checks) {
+      lines.push(`    not checked: ${uncheckedLabel(c)}${c.error ? ` (${c.error})` : ''}`);
+    }
+  };
+
+  const inboxUnchecked = uncheckedIn('INBOX');
   lines.push(`  INBOX not in the queue (${mb.inboxNotQueued.length}):`);
   if (!mb.queueChecked) lines.push('    not checked (queue database unavailable)');
-  else if (mb.inboxNotQueued.length === 0) lines.push('    (none)');
+  else if (mb.inboxNotQueued.length === 0 && inboxUnchecked.length === 0) lines.push('    (none)');
   else mb.inboxNotQueued.forEach(mailboxLine);
+  printUnchecked(inboxUnchecked);
+
+  const draftsUnchecked = uncheckedIn('Drafts');
   lines.push(`  Drafts (${mb.drafts.length}):`);
-  if (mb.drafts.length === 0) lines.push('    (none)');
+  if (mb.drafts.length === 0 && draftsUnchecked.length === 0) lines.push('    (none)');
   else mb.drafts.forEach(mailboxLine);
+  printUnchecked(draftsUnchecked);
+
+  const spamUnchecked = uncheckedIn('Spam');
   lines.push(`  Spam (${mb.spam.length}):`);
-  if (mb.spam.length === 0) lines.push('    (none)');
+  if (mb.spam.length === 0 && spamUnchecked.length === 0) lines.push('    (none)');
   else mb.spam.forEach(mailboxLine);
+  printUnchecked(spamUnchecked);
 
   // 7
   const claims = s.ebikeLocalClaims;
@@ -1226,11 +1381,11 @@ export function formatReportText(report: ScanReport): string {
     );
   } else {
     lines.push('', `7. eBikeLocal shop claims (pending, ${claims.rows.length})`);
-    lines.push('  id | shop_id | claimant_role | message | status | submitted_at');
+    lines.push('  key | id | shop_id | claimant_role | message | status | submitted_at');
     if (claims.rows.length === 0) lines.push('  (none)');
     for (const row of claims.rows) {
       lines.push(
-        `  ${claimCell(row.id)} | ${claimCell(row.shop_id)} | ${claimCell(row.claimant_role)} | ${claimCell(row.message)} | ${claimCell(row.status)} | ${formatWhen(row.submitted_at)}`,
+        `  ${claimCell(row.key)} | ${claimCell(row.id)} | ${claimCell(row.shop_id)} | ${claimCell(row.claimant_role)} | ${claimCell(row.message)} | ${claimCell(row.status)} | ${formatWhen(row.submitted_at)}`,
       );
     }
   }

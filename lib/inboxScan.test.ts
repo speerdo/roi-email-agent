@@ -9,6 +9,7 @@ import {
   buildReport,
   collectInboxScan,
   emptyState,
+  errorMessage,
   exitCodeForReport,
   extractBounceReason,
   extractFailedAddress,
@@ -155,6 +156,34 @@ describe('masking', () => {
     expect(maskLoginCodes('postal code 94103')).toBe('postal code 94103');
   });
 
+  it('does not treat bare verbs as code context, and handles code-first order', () => {
+    const cases: Array<[string, string]> = [
+      ['Please verify 217-555-0142 is our phone', 'Please verify 217-555-0142 is our phone'],
+      ['Can you verify 123 Main St is right', 'Can you verify 123 Main St is right'],
+      ['To confirm access 24 hours a day', 'To confirm access 24 hours a day'],
+      ['482913 is your login code', '<code> is your login code'],
+      ['G-482913 is your Google verification code', '<code> is your Google verification code'],
+    ];
+    for (const [input, expected] of cases) {
+      expect(maskText(input)).toBe(expected);
+    }
+    // "is your ZIP code" is still a ZIP code, not a login code.
+    expect(maskText('62704 is your ZIP code')).toBe('62704 is your ZIP code');
+    expect(maskText('Reset code: 482913')).toBe('Reset code: <code>');
+  });
+
+  it('masks URL-encoded email addresses in links', () => {
+    expect(maskText('https://x.example.com/u/jane.doe%40example.com/reset')).toBe(
+      'https://x.example.com/u/ja***@example.com/reset',
+    );
+    expect(maskText('https://x.example.com/u/jane.doe%2540example.com/reset')).toBe(
+      'https://x.example.com/u/ja***@example.com/reset',
+    );
+    expect(maskText('https://x.example.com/u/jane.doe%40example.com/reset?token=abc')).toBe(
+      'https://x.example.com/u/ja***@example.com/reset',
+    );
+  });
+
   it('masks codes, links and addresses in one body while keeping corrections readable', () => {
     const body =
       'Contact Jane at jane.doe@example.com or (941) 555-0123. Address: 123 Main St, Springfield, IL 62704. Reset: https://example.com/reset?token=abc123&x=1. Your login code is 482913.';
@@ -201,8 +230,8 @@ describe('section 1: directory updates still open', () => {
       updatedAt: '2026-10-19T10:00:00.000Z',
     });
     const first = reportWith({ queueRows: [oldSent] });
-    expect(first.sections.directoryUpdates).toHaveLength(1);
-    const item = first.sections.directoryUpdates[0];
+    expect(first.sections.directoryUpdates.items).toHaveLength(1);
+    const item = first.sections.directoryUpdates.items[0];
     expect(item).toMatchObject({
       key: 'aaaaaaaa',
       brand: 'roi',
@@ -213,15 +242,15 @@ describe('section 1: directory updates still open', () => {
     expect(item?.promise).toContain('We will update their listing right away.');
     expect(item?.fromAddr).toBe('ow***@example.com');
     // No other section lists it.
-    expect(first.sections.waiting).toHaveLength(0);
-    expect(first.sections.failed).toHaveLength(0);
-    expect(first.sections.skipped).toHaveLength(0);
-    expect(first.sections.bounces).toHaveLength(0);
+    expect(first.sections.waiting.items).toHaveLength(0);
+    expect(first.sections.failed.items).toHaveLength(0);
+    expect(first.sections.skipped.items).toHaveLength(0);
+    expect(first.sections.bounces.items).toHaveLength(0);
 
     // Marking handled removes it for good, even though it is old.
     const handled = markHandled(emptyState(), 'aaaaaaaa', 'hours fixed', NOW);
     const after = reportWith({ queueRows: [oldSent], state: handled });
-    expect(after.sections.directoryUpdates).toHaveLength(0);
+    expect(after.sections.directoryUpdates.items).toHaveLength(0);
     expect(formatReportText(after)).not.toContain('aaaaaaaa');
   });
 
@@ -240,17 +269,33 @@ describe('section 1: directory updates still open', () => {
     ];
     const report = reportWith({ queueRows: rows });
     // Oldest first: b0000001 is 2026-12-26, the rest default to 2026-12-22.
-    expect(report.sections.directoryUpdates.map((i) => i.key)).toEqual([
+    expect(report.sections.directoryUpdates.items.map((i) => i.key)).toEqual([
       'b0000002',
       'b0000003',
       'b0000004',
       'b0000005',
       'b0000001',
     ]);
-    const byKey = Object.fromEntries(report.sections.directoryUpdates.map((i) => [i.key, i]));
+    const byKey = Object.fromEntries(report.sections.directoryUpdates.items.map((i) => [i.key, i]));
     expect(byKey.b0000002?.reason).toBe('category');
     expect(byKey.b0000005?.reason).toBe('promise');
     expect(byKey.b0000005?.promise).toContain('listing will be updated');
+  });
+
+  it('keeps 1,200 characters of the body so corrections at the end are not cut off', () => {
+    const body = `${'x'.repeat(450)} HOURS: Mon-Fri 9-5; BRANDS: Alpha, Beta`;
+    const report = reportWith({
+      queueRows: [
+        row({
+          id: 'b1000001-0000-4000-8000-000000000001',
+          category: 'listing_update',
+          bodySnippet: body,
+        }),
+      ],
+    });
+    const item = report.sections.directoryUpdates.items[0];
+    expect(item?.body).toContain('HOURS: Mon-Fri 9-5; BRANDS: Alpha, Beta');
+    expect(formatReportText(report)).toContain('BRANDS: Alpha, Beta');
   });
 
   it('wins over sections 2, 3 and 4 (nothing listed twice)', () => {
@@ -270,10 +315,10 @@ describe('section 1: directory updates still open', () => {
       }),
     ];
     const report = reportWith({ queueRows: rows });
-    expect(report.sections.directoryUpdates).toHaveLength(3);
-    expect(report.sections.waiting).toHaveLength(0);
-    expect(report.sections.failed).toHaveLength(0);
-    expect(report.sections.skipped).toHaveLength(0);
+    expect(report.sections.directoryUpdates.items).toHaveLength(3);
+    expect(report.sections.waiting.items).toHaveLength(0);
+    expect(report.sections.failed.items).toHaveLength(0);
+    expect(report.sections.skipped.items).toHaveLength(0);
     const text = formatReportText(report);
     expect(text.match(/c0000001/g)).toHaveLength(1);
     expect(text.match(/c0000002/g)).toHaveLength(1);
@@ -291,9 +336,9 @@ describe('section 2: waiting for a button', () => {
       row({ id: 'd0000003-0000-4000-8000-000000000003', status: 'pending', category: 'support', receivedAt: '2026-11-01T11:00:00.000Z' }),
     ];
     const report = reportWith({ queueRows: rows });
-    expect(report.sections.waiting.map((i) => i.key)).toEqual(['d0000001', 'd0000003']);
-    expect(report.sections.waiting[0]?.hoursWaiting).toBe(49);
-    expect(report.sections.waiting[1]?.hoursWaiting).toBeGreaterThan(1000);
+    expect(report.sections.waiting.items.map((i) => i.key)).toEqual(['d0000001', 'd0000003']);
+    expect(report.sections.waiting.items[0]?.hoursWaiting).toBe(49);
+    expect(report.sections.waiting.items[1]?.hoursWaiting).toBeGreaterThan(1000);
   });
 });
 
@@ -325,14 +370,14 @@ describe('section 3: failed', () => {
     ];
     const report = reportWith({ queueRows: rows, secrets: ['p4ssw0rd'] });
     // Newest first: e0000002 is 2026-12-27, e0000001 is 2026-11-15.
-    expect(report.sections.failed.map((i) => i.key)).toEqual(['e0000002', 'e0000001']);
-    const errorItem = report.sections.failed.find((i) => i.key === 'e0000001');
+    expect(report.sections.failed.items.map((i) => i.key)).toEqual(['e0000002', 'e0000001']);
+    const errorItem = report.sections.failed.items.find((i) => i.key === 'e0000001');
     expect(errorItem?.status).toBe('error');
     expect(errorItem?.reason).not.toContain('p4ssw0rd');
     expect(errorItem?.reason).not.toContain('postgres://');
     expect(errorItem?.reason).not.toContain('jane.doe@example.com');
     expect(errorItem?.reason).toContain('ja***@example.com');
-    expect(report.sections.failed.find((i) => i.key === 'e0000002')?.reason).toContain('stuck in sending');
+    expect(report.sections.failed.items.find((i) => i.key === 'e0000002')?.reason).toContain('stuck in sending');
     expect(formatReportText(report)).not.toContain('p4ssw0rd');
   });
 });
@@ -365,17 +410,58 @@ describe('section 4: skipped, worth a look', () => {
       row({ id: 'f0000004-0000-4000-8000-000000000004', status: 'skipped', category: 'dmarc', skipReason: 'dmarc_report' }),
       row({ id: 'f0000005-0000-4000-8000-000000000005', status: 'skipped', category: 'bounce', skipReason: 'bounce' }),
       row({ id: 'f0000006-0000-4000-8000-000000000006', status: 'skipped', category: 'recycling_request', skipReason: 'recycling_form_make_handled' }),
-      row({ id: 'f0000007-0000-4000-8000-000000000007', status: 'skipped', category: 'spam', skipReason: 'spam', receivedAt: '2026-12-01T10:00:00.000Z' }),
+      row({
+        id: 'f0000007-0000-4000-8000-000000000007',
+        status: 'skipped',
+        category: 'spam',
+        skipReason: 'spam',
+        receivedAt: '2026-12-01T10:00:00.000Z',
+        createdAt: '2026-12-01T10:00:00.000Z',
+      }),
     ];
     const report = reportWith({ queueRows: rows });
-    expect(report.sections.skipped.map((i) => i.key)).toEqual(['f0000001', 'f0000002']);
-    const spam = report.sections.skipped[0];
+    expect(report.sections.skipped.items.map((i) => i.key)).toEqual(['f0000001', 'f0000002']);
+    const spam = report.sections.skipped.items[0];
     expect(spam?.body).toContain('(941) 555-0123');
     expect(spam?.body).toContain('123 Main St, Springfield, IL 62704');
     expect(spam?.body).toContain('re***@example.com');
     expect(spam?.body).not.toContain('real.person@example.com');
     // The excluded bounce row belongs to section 5, never section 4.
-    expect(report.sections.bounces.map((i) => i.key)).toEqual(['f0000005']);
+    expect(report.sections.bounces.items.map((i) => i.key)).toEqual(['f0000005']);
+  });
+
+  it('uses the later of received_at and created_at for the --since cutoff', () => {
+    const rows = [
+      // Arrived just before the cutoff but queued after it: must be included.
+      row({
+        id: 'f2000001-0000-4000-8000-000000000001',
+        status: 'skipped',
+        category: 'spam',
+        skipReason: 'spam',
+        receivedAt: '2026-12-19T23:00:00.000Z',
+        createdAt: '2026-12-20T00:30:00.000Z',
+      }),
+      // Queued before the cutoff but received after it: later value wins.
+      row({
+        id: 'f2000002-0000-4000-8000-000000000002',
+        status: 'skipped',
+        category: 'spam',
+        skipReason: 'spam',
+        receivedAt: '2026-12-20T01:00:00.000Z',
+        createdAt: '2026-12-19T23:00:00.000Z',
+      }),
+      // Both before the cutoff: excluded.
+      row({
+        id: 'f2000003-0000-4000-8000-000000000003',
+        status: 'skipped',
+        category: 'spam',
+        skipReason: 'spam',
+        receivedAt: '2026-12-19T22:00:00.000Z',
+        createdAt: '2026-12-19T23:00:00.000Z',
+      }),
+    ];
+    const report = reportWith({ queueRows: rows });
+    expect(report.sections.skipped.items.map((i) => i.key)).toEqual(['f2000002', 'f2000001']);
   });
 
   it('shows only sender and subject for no-reply and social senders', () => {
@@ -400,8 +486,8 @@ describe('section 4: skipped, worth a look', () => {
       }),
     ];
     const report = reportWith({ queueRows: rows });
-    expect(report.sections.skipped).toHaveLength(1);
-    expect(report.sections.skipped[0]?.body).toBeNull();
+    expect(report.sections.skipped.items).toHaveLength(1);
+    expect(report.sections.skipped.items[0]?.body).toBeNull();
     const text = formatReportText(report);
     expect(text).toContain('no***@example.com');
     expect(text).toContain('Automated notice');
@@ -436,8 +522,8 @@ describe('section 5: bounced replies', () => {
       receivedAt: '2026-12-21T09:05:00.000Z',
     });
     const report = reportWith({ queueRows: [sent, bounce] });
-    expect(report.sections.bounces).toHaveLength(1);
-    const item = report.sections.bounces[0];
+    expect(report.sections.bounces.items).toHaveLength(1);
+    const item = report.sections.bounces.items[0];
     expect(item).toMatchObject({
       key: '52000001',
       brand: 'roi',
@@ -483,6 +569,7 @@ describe('section 5: bounced replies', () => {
       subject: 'Old bounce',
       bodySnippet: 'Final-Recipient: rfc822; someone@example.com',
       receivedAt: '2026-12-01T09:10:00.000Z',
+      createdAt: '2026-12-01T09:10:00.000Z',
     });
     const noAddress = row({
       id: '52000004-0000-4000-8000-000000000004',
@@ -494,12 +581,39 @@ describe('section 5: bounced replies', () => {
       receivedAt: '2026-12-24T09:10:00.000Z',
     });
     const report = reportWith({ queueRows: [sent, bounce, oldBounce, noAddress] });
-    expect(report.sections.bounces.map((i) => i.key)).toEqual(['52000004', '52000002']);
-    const matched = report.sections.bounces[1];
+    expect(report.sections.bounces.items.map((i) => i.key)).toEqual(['52000004', '52000002']);
+    const matched = report.sections.bounces.items[1];
     expect(matched?.matchedReply?.key).toBe('51000002');
     expect(matched?.matchedReply?.to).toBe('vi***@example.com');
-    expect(report.sections.bounces[0]?.failedAddr).toBeNull();
-    expect(report.sections.bounces[0]?.matchedReply).toBeNull();
+    expect(report.sections.bounces.items[0]?.failedAddr).toBeNull();
+    expect(report.sections.bounces.items[0]?.matchedReply).toBeNull();
+  });
+
+  it('uses the later of received_at and created_at for bounces too', () => {
+    const bounce = row({
+      id: '52000010-0000-4000-8000-000000000010',
+      status: 'skipped',
+      category: 'bounce',
+      skipReason: 'bounce',
+      fromAddr: 'mailer-daemon@example.com',
+      subject: 'Delayed queue bounce',
+      bodySnippet: 'Final-Recipient: rfc822; late@example.com\nStatus: 5.1.1 mailbox unavailable',
+      receivedAt: '2026-12-19T23:00:00.000Z',
+      createdAt: '2026-12-20T00:30:00.000Z',
+    });
+    const oldBounce = row({
+      id: '52000011-0000-4000-8000-000000000011',
+      status: 'skipped',
+      category: 'bounce',
+      skipReason: 'bounce',
+      fromAddr: 'mailer-daemon@example.com',
+      subject: 'Too old',
+      bodySnippet: 'Final-Recipient: rfc822; old@example.com',
+      receivedAt: '2026-12-19T22:00:00.000Z',
+      createdAt: '2026-12-19T23:00:00.000Z',
+    });
+    const report = reportWith({ queueRows: [bounce, oldBounce] });
+    expect(report.sections.bounces.items.map((i) => i.key)).toEqual(['52000010']);
   });
 
   it('extract helpers return null on empty input', () => {
@@ -563,6 +677,30 @@ describe('section 6: in the mailbox but not in the queue', () => {
     expect(text).toContain('COULD NOT CHECK queue database: connect failed');
   });
 
+  it('shows the masked To address for Drafts headers', () => {
+    const headers = [
+      header({
+        uid: 1,
+        folder: 'Drafts',
+        fromName: null,
+        fromAddr: null,
+        toName: 'Recipient Name',
+        toAddr: 'recipient@example.com',
+        subject: 'Draft subject',
+      }),
+    ];
+    const report = reportWith({ mailboxHeaders: headers });
+    const draft = report.sections.mailbox.drafts[0];
+    expect(draft?.toName).toBe('Recipient Name');
+    expect(draft?.toAddr).toBe('re***@example.com');
+    const text = formatReportText(report);
+    expect(text).toContain('To: Recipient Name <re***@example.com>');
+    expect(text).not.toContain('(unknown sender)');
+    expect(text).not.toContain('recipient@example.com');
+    const parsed = JSON.parse(formatReportJson(report)) as ScanReport;
+    expect(parsed.sections.mailbox.drafts[0]?.toAddr).toBe('re***@example.com');
+  });
+
   it('drops handled mailbox items', () => {
     const headers = [header({ uid: 1, folder: 'INBOX', messageId: '<new@example.com>', subject: 'Seen' })];
     const key = createHash('sha256').update('new@example.com').digest('hex').slice(0, 8);
@@ -581,7 +719,7 @@ describe('section 7: eBikeLocal shop claims', () => {
     expect(formatReportText(report)).toContain('not checked (EBL_DATABASE_URL is not set)');
   });
 
-  it('lists pending claims since the cutoff with the required columns and masking', () => {
+  it('lists all pending claims (ignoring --since), prints keys, masks text and keeps the columns', () => {
     const claims = [
       claim({
         id: '71000001-0000-4000-8000-000000000001',
@@ -590,6 +728,7 @@ describe('section 7: eBikeLocal shop claims', () => {
           'Email me at owner@example.com or call (941) 555-0123; shop is at 123 Main St, Springfield, IL 62704. Login code: 482913. https://example.com/claim?x=1',
       }),
       claim({ id: '71000002-0000-4000-8000-000000000002', status: 'approved', message: 'Approved already' }),
+      // Older than --since: pending claims must ignore the cutoff.
       claim({ id: '71000003-0000-4000-8000-000000000003', submitted_at: '2026-12-01T09:00:00.000Z' }),
       claim({ id: '71000004-0000-4000-8000-000000000004', submitted_at: '2026-12-24T09:00:00.000Z', message: 'Newer pending' }),
     ];
@@ -600,7 +739,9 @@ describe('section 7: eBikeLocal shop claims', () => {
     expect(rows.map((r) => r.id)).toEqual([
       '71000004-0000-4000-8000-000000000004',
       '71000001-0000-4000-8000-000000000001',
+      '71000003-0000-4000-8000-000000000003',
     ]);
+    expect(rows.map((r) => r.key)).toEqual(['71000004', '71000001', '71000003']);
     const first = rows[1];
     expect(first?.message).toContain('ow***@example.com');
     expect(first?.message).toContain('(941) 555-0123');
@@ -611,6 +752,7 @@ describe('section 7: eBikeLocal shop claims', () => {
     expect(first?.message).not.toContain('482913');
     expect(first?.message).not.toContain('?x=1');
     expect(Object.keys(rows[0] ?? {})).toEqual([
+      'key',
       'id',
       'shop_id',
       'claimant_role',
@@ -619,7 +761,9 @@ describe('section 7: eBikeLocal shop claims', () => {
       'submitted_at',
     ]);
     const text = formatReportText(report);
-    expect(text).toContain('id | shop_id | claimant_role | message | status | submitted_at');
+    expect(text).toContain('key | id | shop_id | claimant_role | message | status | submitted_at');
+    expect(text).toContain('  71000001 | 71000001-0000-4000-8000-000000000001');
+    expect(text).toContain('71000003-0000-4000-8000-000000000003');
     expect(text).not.toContain('owner@example.com');
     expect(text).not.toContain('Approved already');
   });
@@ -677,12 +821,24 @@ describe('source failures and last-scan time', () => {
     expect(text).not.toContain('p4ssw0rd');
     expect(text).not.toContain('postgres://');
     expect(text).not.toContain('jane.doe@example.com');
+    // Section 6 names the unchecked mailbox in each folder instead of "(none)".
+    expect(text.match(/not checked: downtowndry mailbox/g)?.length).toBe(3);
+    expect(text).not.toContain('  Drafts (0):\n    (none)');
+    expect(text).not.toContain('  Spam (0):\n    (none)');
     expect(report.notices[0]).toContain('COULD NOT CHECK downtowndry mailbox');
     const json = formatReportJson(report);
     expect(json).toContain('COULD NOT CHECK downtowndry mailbox');
     expect(json).not.toContain('p4ssw0rd');
     expect(json).not.toContain('postgres://');
     expect(json).not.toContain('jane.doe@example.com');
+    expect(report.sections.mailbox.checks).toContainEqual({
+      brand: 'downtowndry',
+      folder: 'INBOX',
+      checked: false,
+      error: expect.any(String),
+    });
+    const parsed = JSON.parse(json) as ScanReport;
+    expect(parsed.sections.mailbox.checks.filter((c) => c.brand === 'downtowndry' && !c.checked)).toHaveLength(3);
   });
 
   it('exits 0 and advances lastScan when every source succeeds', async () => {
@@ -728,7 +884,94 @@ describe('source failures and last-scan time', () => {
     expect(report.sections.mailbox.inboxNotQueued).toHaveLength(0);
     expect(exitCodeForReport(report)).toBe(2);
     expect(nextStateAfterScan(state, report, NOW).lastScan).toBe(state.lastScan);
-    expect(formatReportText(report)).toContain('COULD NOT CHECK queue database');
+    const text = formatReportText(report);
+    expect(text).toContain('COULD NOT CHECK queue database');
+    // Sections 1-5 must say "not checked", never "(0)"/"none".
+    expect(text).toContain('1. Directory updates still open (not checked)');
+    expect(text).toContain('2. Waiting for a button (not checked)');
+    expect(text).toContain('3. Failed (not checked)');
+    expect(text).toContain('4. Skipped, worth a look (not checked)');
+    expect(text).toContain('5. Bounced replies (not checked)');
+    expect(text).not.toContain('1. Directory updates still open (0)');
+    expect(text).not.toContain('5. Bounced replies (0)');
+    expect(text).toContain('INBOX not in the queue (0):\n    not checked (queue database unavailable)');
+    // --json carries the same distinction.
+    const parsed = JSON.parse(formatReportJson(report)) as ScanReport;
+    expect(parsed.sections.directoryUpdates).toEqual({ checked: false, items: [] });
+    expect(parsed.sections.waiting.checked).toBe(false);
+    expect(parsed.sections.failed.checked).toBe(false);
+    expect(parsed.sections.skipped.checked).toBe(false);
+    expect(parsed.sections.bounces.checked).toBe(false);
+    expect(parsed.sections.mailbox.queueChecked).toBe(false);
+  });
+
+  it('reports a missing Drafts/Spam folder as COULD NOT CHECK and names it in section 6', async () => {
+    const report = await collectInboxScan({
+      now: NOW,
+      since: SINCE,
+      state: emptyState(),
+      readers: {
+        brands: brands.filter((b) => b.id === 'roi'),
+        readQueue: async () => [],
+        readMailbox: async () => ({
+          headers: [header({ uid: 1, folder: 'INBOX', messageId: '<new@example.com>', subject: 'Still checked' })],
+          missingFolders: ['Drafts'],
+        }),
+        readClaims: null,
+      },
+    });
+    expect(report.ok).toBe(false);
+    expect(exitCodeForReport(report)).toBe(2);
+    expect(report.failures).toEqual([
+      { source: 'roi Drafts folder', error: 'folder not found in mailbox' },
+    ]);
+    expect(report.sections.mailbox.checks).toEqual([
+      { brand: 'roi', folder: 'INBOX', checked: true, error: null },
+      { brand: 'roi', folder: 'Drafts', checked: false, error: 'folder not found in mailbox' },
+      { brand: 'roi', folder: 'Spam', checked: true, error: null },
+    ]);
+    expect(report.sections.mailbox.inboxNotQueued.map((i) => i.subject)).toEqual(['Still checked']);
+    const text = formatReportText(report);
+    expect(text).toContain('COULD NOT CHECK roi Drafts folder: folder not found in mailbox');
+    expect(text).toContain('not checked: roi Drafts folder (folder not found in mailbox)');
+    expect(text).toContain('  Spam (0):\n    (none)');
+    const parsed = JSON.parse(formatReportJson(report)) as ScanReport;
+    expect(parsed.sections.mailbox.checks.find((c) => c.folder === 'Drafts')).toEqual({
+      brand: 'roi',
+      folder: 'Drafts',
+      checked: false,
+      error: 'folder not found in mailbox',
+    });
+  });
+
+  it('appends IMAP responseText to Command failed and sanitizes it', async () => {
+    const err = Object.assign(new Error('Command failed'), {
+      responseText: 'NO [AUTHENTICATIONFAILED] Invalid credentials for user@example.com password=p4ssw0rd',
+    });
+    expect(errorMessage(err)).toContain('Command failed: NO [AUTHENTICATIONFAILED]');
+    const report = await collectInboxScan({
+      now: NOW,
+      since: SINCE,
+      state: emptyState(),
+      secrets: ['p4ssw0rd'],
+      readers: {
+        brands: brands.filter((b) => b.id === 'roi'),
+        readQueue: async () => [],
+        readMailbox: async () => {
+          throw err;
+        },
+        readClaims: null,
+      },
+    });
+    const failure = report.failures[0];
+    expect(failure?.error).toContain('NO [AUTHENTICATIONFAILED]');
+    expect(failure?.error).toContain('us***@example.com');
+    expect(failure?.error).not.toContain('user@example.com');
+    expect(failure?.error).not.toContain('p4ssw0rd');
+    const text = formatReportText(report);
+    expect(text).toContain('NO [AUTHENTICATIONFAILED]');
+    expect(text).not.toContain('user@example.com');
+    expect(text).not.toContain('p4ssw0rd');
   });
 
   it('reports an eBikeLocal claims failure without stopping other sources', async () => {
@@ -843,11 +1086,11 @@ describe('keys and since', () => {
     const report = reportWith({
       queueRows: [row({ id: 'a1b2c3d4-0000-4000-8000-000000000001', receivedAt: '2026-12-26T10:00:00.000Z' })],
     });
-    expect(report.sections.waiting).toHaveLength(0);
+    expect(report.sections.waiting.items).toHaveLength(0);
     const waitingReport = reportWith({
       queueRows: [row({ id: 'a1b2c3d4-0000-4000-8000-000000000001', receivedAt: '2026-12-20T10:00:00.000Z' })],
     });
-    expect(waitingReport.sections.waiting[0]?.key).toBe('a1b2c3d4');
+    expect(waitingReport.sections.waiting.items[0]?.key).toBe('a1b2c3d4');
   });
 
   it('resolves --since, then lastScan, then 7 days', () => {
