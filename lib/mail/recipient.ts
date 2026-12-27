@@ -28,6 +28,8 @@
 // so this pure matcher stays decoupled from the full app env (EMAIL_PASS,
 // DATABASE_URL, ...) — same pattern as lib/mail/prefilter.ts.
 
+import { UNREADABLE_REPLY_TO } from './address.js';
+
 export interface RecipientInput {
   /** Reply-To header value from the inbound message, or null/undefined
    *  when absent. The DB column is nullable; pass it through verbatim. */
@@ -71,12 +73,17 @@ function ownMailbox(): string {
  *      own mailbox. (Reply-To wins over From per RFC 5322 §3.6.2.)
  *   2. Otherwise From, subject to the same filters.
  *   3. Otherwise null — no safe reply target exists.
+ * A Reply-To that could not be read (UNREADABLE_REPLY_TO) is null outright.
  */
 export function replyRecipient(input: RecipientInput): ResolvedRecipient | null {
   const me = ownMailbox();
 
   const replyTo = typeof input.replyTo === 'string' ? input.replyTo.trim() : '';
   const fromAddr = typeof input.fromAddr === 'string' ? input.fromAddr.trim() : '';
+
+  // The sender asked for replies somewhere we cannot read. Falling back to
+  // From would answer the wrong party (the form bot, for Web3Forms).
+  if (replyTo === UNREADABLE_REPLY_TO) return null;
 
   if (replyTo) {
     const lt = replyTo.toLowerCase();

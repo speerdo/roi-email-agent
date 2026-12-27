@@ -1,6 +1,7 @@
 import { ImapFlow, type ImapFlowOptions, type FetchMessageObject } from 'imapflow';
 import { simpleParser } from 'mailparser';
 import { getEnv } from './env.js';
+import { readHeaderAddress, UNREADABLE_REPLY_TO } from './mail/address.js';
 
 // ---- Public types ---------------------------------------------------------
 
@@ -248,16 +249,16 @@ async function parseFetched(raw: FetchMessageObject): Promise<FetchedMessage> {
     return undefined;
   };
 
-  const fromValue = parsed.from?.value?.[0];
-  const fromAddr = fromValue?.address ?? '';
-  const fromName = fromValue?.name;
+  const from = readHeaderAddress(parsed, 'from');
+  const fromAddr = from.address ?? '';
+  const fromName = from.name;
   // Reply-To: when present, this is the address a reply must actually go
   // to (e.g. Web3Forms notifications carry From=notify@web3forms.com but
   // Reply-To=<the real submitter>). Without this, every approved reply to
   // a form submission gets mailed back to the notification bot instead of
   // the human who wrote in. See lib/mail/recipient.ts.
-  const replyToValue = parsed.replyTo?.value?.[0];
-  const replyTo = replyToValue?.address ?? undefined;
+  const reply = readHeaderAddress(parsed, 'reply-to');
+  const replyTo = reply.unreadable ? UNREADABLE_REPLY_TO : reply.address;
   const text = parsed.text ?? '';
   const receivedAt =
     parsed.date ??

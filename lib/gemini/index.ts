@@ -69,7 +69,9 @@ let cachedClient: GoogleGenAI | null = null;
 function getClient(): GoogleGenAI {
   if (cachedClient) return cachedClient;
   const env = getEnv();
-  cachedClient = new GoogleGenAI({ apiKey: env.GEMINI_API_KEY });
+  // SDK 3 defaults to the `v1` REST API; stay on the one these calls were
+  // written and verified against (REA-3).
+  cachedClient = new GoogleGenAI({ apiKey: env.GEMINI_API_KEY, apiVersion: 'v1beta' });
   return cachedClient;
 }
 

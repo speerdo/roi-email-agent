@@ -81,7 +81,8 @@ export async function fetchMailboxStatus(
 ): Promise<MailboxStatus> {
   return withImap(async (client) => {
     const s = await client.status(mailbox, { uidNext: true, uidValidity: true });
-    if (typeof s.uidNext !== 'number' || s.uidValidity === undefined) {
+    // imapflow answers false when the STATUS command could not run.
+    if (!s || typeof s.uidNext !== 'number' || s.uidValidity === undefined) {
       throw new Error('STATUS reply missing UIDNEXT/UIDVALIDITY');
     }
     return { uidNext: s.uidNext, uidValidity: Number(s.uidValidity) };

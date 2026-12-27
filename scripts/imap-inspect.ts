@@ -41,8 +41,8 @@ async function main() {
     await client.connect();
     console.log(`connected to ${env.EMAIL_IMAP_HOST}:${env.EMAIL_IMAP_PORT} as ${env.EMAIL_USER}`);
 
-    const status = await client.status(mailbox, { messages: true, unseen: true });
-    console.log(`INBOX status: messages=${status.messages} unseen=${status.unseen}\n`);
+    const status = (await client.status(mailbox, { messages: true, unseen: true })) || undefined;
+    console.log(`INBOX status: messages=${status?.messages} unseen=${status?.unseen}\n`);
 
     let count = 0;
     for await (const msg of fetchSinceUid(client, mailbox, uid, { limit })) {
