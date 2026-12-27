@@ -30,6 +30,7 @@ import { getEnv } from '../env.js';
 import { resolveCityPage } from '../site/resolveCityPage.js';
 import { renderRecyclingHelp, greetingName } from '../mail/templates/recyclingHelp.js';
 import { stripDraftSignoff } from '../mail/signature.js';
+import { formatRequest, parseRecyclingForm, spamReason } from '../recycling/form.js';
 import {
   type RunSummary,
   newRunSummary,
@@ -256,6 +257,13 @@ export async function processMessage(
     from: { address: msg.fromAddr, name: msg.fromName },
     contentType: msg.contentType,
   }, brand);
+
+  // REA-5: recycling form requests are reply-worthy. Record them and let the
+  // card step (lib/recycling/cards.ts) wait for Make's draft; only spam is
+  // skipped. No Gemini call either way.
+  if (pre.matched && pre.category === 'recycling_request') {
+    return recordRecyclingRequest(msg, messageId, snippet, pre.markRead, summary, brand);
+  }
 
   if (pre.matched) {
     // DowntownDry newsletter signups: skip + mark read like any pre-filter
@@ -534,6 +542,60 @@ export async function processMessage(
   };
 }
 
+// ---- Recycling form (REA-5) ------------------------------------------------
+
+async function recordRecyclingRequest(
+  msg: FetchedMessage,
+  messageId: string,
+  snippet: string,
+  markSpamRead: boolean,
+  summary: RunSummary,
+  brand: BrandProfile,
+): Promise<ProcessMessageResult> {
+  const info = parseRecyclingForm(msg.text);
+  const spam = spamReason(info, msg.text);
+  const status = spam ? 'skipped' : 'awaiting_draft';
+  const skipReason = spam ? 'recycling_form_spam' : null;
+
+  const rowId = await insertRow({
+    messageId,
+    imapUid: msg.uid,
+    fromAddr: msg.fromAddr,
+    fromName: msg.fromName,
+    replyTo: msg.replyTo,
+    subject: msg.subject,
+    bodySnippet: formatRequest(info, snippet),
+    category: 'recycling_request',
+    shouldReply: !spam,
+    draftReply: null,
+    status,
+    skipReason,
+    inReplyTo: msg.inReplyTo,
+    emailReferences: msg.references,
+    receivedAt: msg.receivedAt,
+    locationHint: info,
+    brand,
+  });
+  if (rowId === null) return { status: 'error', uid: msg.uid };
+
+  // The card says so too.
+  if (!info.readable) console.warn(`[poll] recycling form unreadable uid=${msg.uid}: check the Web3Forms template`);
+  if (spam) console.log(`[poll] recycling spam uid=${msg.uid}: ${spam}`);
+  bumpCategory(summary, 'recycling_request');
+  if (skipReason) bumpSkipReason(summary, skipReason);
+  bumpStatus(summary, status);
+
+  // A request with a card stays unread until Approve or Reject, like any other.
+  return {
+    status: 'inserted',
+    uid: msg.uid,
+    rowId,
+    category: 'recycling_request',
+    shouldReply: !spam,
+    markRead: spam ? markSpamRead : false,
+  };
+}
+
 // ---- Newsletter capture (brand.newsletterSubscribers) ---------------------
 
 /**
@@ -629,7 +691,7 @@ interface InsertRowInput {
   category: string | null;
   shouldReply: boolean;
   draftReply: string | null;
-  status: 'pending' | 'skipped' | 'error';
+  status: 'pending' | 'skipped' | 'error' | 'awaiting_draft';
   skipReason: string | null;
   errorDetail?: string;
   inReplyTo?: string;

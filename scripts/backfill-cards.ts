@@ -16,6 +16,7 @@ import { createInterface } from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
 import { and, eq, isNull } from 'drizzle-orm';
 import { getDb } from '../lib/db.js';
+import { isRecyclingInfo } from '../lib/recycling/form.js';
 import { emailQueue } from '../db/schema.js';
 import { postCard } from '../lib/discord/rest.js';
 import { getBrand } from '../lib/brands/index.js';
@@ -34,6 +35,7 @@ async function main() {
       bodySnippet: emailQueue.bodySnippet,
       receivedAt: emailQueue.receivedAt,
       routingLabel: emailQueue.routingLabel,
+      locationHint: emailQueue.locationHint,
       brand: emailQueue.brand,
     })
     .from(emailQueue)
@@ -74,6 +76,7 @@ async function main() {
         bodySnippet: r.bodySnippet,
         receivedAt: r.receivedAt,
         routing: r.routingLabel,
+        recycling: isRecyclingInfo(r.locationHint) ? r.locationHint : null,
       }, getBrand(r.brand ?? 'roi'));
       await db
         .update(emailQueue)

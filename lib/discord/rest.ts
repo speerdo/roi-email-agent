@@ -14,6 +14,9 @@ import type { BrandProfile } from '../brands/index.js';
 import { buildCustomId } from './verify.js';
 import { InteractionResponseType, type InteractionType } from 'discord-interactions';
 import { recipientDisplay } from '../mail/recipient.js';
+import type { RecyclingInfo } from '../recycling/form.js';
+import { feeLines } from '../recycling/fees.js';
+import { STATE_CODES } from '../recycling/match.js';
 
 // ---- Public types ---------------------------------------------------------
 
@@ -35,6 +38,8 @@ export interface CardRow {
    *  Empty/null for non-recycling_help categories. Shown as a card field
    *  so a reviewer can catch a bad city resolution BEFORE approving. */
   routing: string | null;
+  /** REA-5: set for recycling form requests (email_queue.location_hint). */
+  recycling?: RecyclingInfo | null;
 }
 
 export interface PostedCard {
@@ -87,7 +92,10 @@ export function codeBlock(text: string, maxLen: number, emptyPlaceholder: string
   if (text.length === 0) return emptyPlaceholder;
   const budget = maxLen - 9;
   const needsTrunc = text.length > budget;
-  const body = needsTrunc ? `${text.slice(0, budget - 1)}…` : text;
+  const cut = needsTrunc ? `${text.slice(0, budget - 1)}…` : text;
+  // Inbound text must not close the fence and render as markdown (hidden
+  // links, mentions). Display only; the sent text is read from the row.
+  const body = cut.replace(/`(?=`)/g, '`\u200b').slice(0, maxLen - 8);
   return `\`\`\`\n${body}\n\`\`\``;
 }
 
@@ -101,6 +109,64 @@ export function codeBlock(text: string, maxLen: number, emptyPlaceholder: string
  * original email snippet sits alongside it in a field so the reviewer can
  * judge alignment without leaving Discord.
  */
+// ---- Untrusted text outside code blocks -----------------------------------
+
+/** Break masked links ("[text](url)") and mention syntax in names, subjects
+ *  and addresses, which Discord would otherwise render. */
+export function defuse(text: string): string {
+  return text.replace(/\]\s*\(/g, '] (').replace(/<(?=[@#])/g, '<\u200b').replace(/`/g, "'");
+}
+
+// ---- Recycling card parts (REA-5) -----------------------------------------
+
+const DRAFT_WARNINGS: Record<NonNullable<RecyclingInfo['draft']>, string | null> = {
+  matched: null,
+  uncertain: "Can't tell which of Make's drafts answers this request, so none is shown. Check the Drafts folder, or use Edit.",
+  missing: 'No Make draft after 30 minutes. Make may have answered on its own: check before replying.',
+  unavailable: "Couldn't read the Drafts folder. Make may have answered on its own: check before replying.",
+};
+
+function recyclingWarnings(row: CardRow): string[] {
+  const info = row.recycling;
+  if (!info) return [];
+  const out: string[] = [];
+  const draft = info.draft ? DRAFT_WARNINGS[info.draft] : null;
+  if (draft) out.push(draft);
+  if (info.answered) out.push('Sent already has mail to this address since the request.');
+  if (!info.readable) out.push("Couldn't read the form fields.");
+  if (row.draftReply && /best buy|staples/i.test(row.draftReply)) {
+    out.push("Make's draft can be wrong about Staples and Best Buy fees. Compare with the fees below.");
+  }
+  return out;
+}
+
+function recyclingFields(row: CardRow): Array<{ name: string; value: string; inline: boolean }> {
+  const info = row.recycling;
+  if (!info) return [];
+  const fields = [];
+  const warnings = recyclingWarnings(row);
+  if (warnings.length > 0) {
+    fields.push({ name: '⚠️ Check before approving', value: warnings.join('\n'), inline: false });
+  }
+  const fees = feeLines(info.state, info.devices, STATE_CODES, `${info.message} ${row.draftReply ?? ''}`);
+  if (fees) {
+    fields.push({
+      name: truncatePlain(defuse(`Store fees in ${info.state}`), 256),
+      value: codeBlock(fees, MAX_EMBED_FIELD_VALUE, ''),
+      inline: false,
+    });
+  }
+  return fields;
+}
+
+/** Discord rejects an embed over 6000 characters in total. */
+const MAX_EMBED_TOTAL = 6000;
+
+function descriptionBudget(title: string, fields: Array<{ name: string; value: string }>): number {
+  const used = title.length + fields.reduce((n, f) => n + f.name.length + f.value.length, 0);
+  return Math.min(MAX_EMBED_DESCRIPTION, MAX_EMBED_TOTAL - used - 100);
+}
+
 // ---- Card title -----------------------------------------------------------
 
 /**
@@ -110,7 +176,7 @@ export function codeBlock(text: string, maxLen: number, emptyPlaceholder: string
  * the card it edits.
  */
 export function cardTitle(subject: string | null | undefined, prefix = ''): string {
-  const base = subject ?? '(no subject)';
+  const base = defuse(subject ?? '(no subject)');
   return truncatePlain(prefix ? `${prefix} ${base}` : base, MAX_EMBED_TITLE);
 }
 
@@ -122,7 +188,6 @@ export function buildCardPayload(row: CardRow, cardPrefix = ''): Record<string, 
   // refuses (noreply / our own mailbox), render a clear marker instead.
   const recipient = recipientDisplay({ replyTo: row.replyTo, fromAddr: row.fromAddr }, row.fromName);
   const fromLabel = recipient ?? `⚠️ no reply target (from=${row.fromAddr})`;
-  const draftBlock = codeBlock(row.draftReply ?? '', MAX_EMBED_DESCRIPTION, '*(no draft)*');
   const snippetBlock = codeBlock(row.bodySnippet ?? '', MAX_EMBED_FIELD_VALUE, '*(no content)*');
   const received = row.receivedAt instanceof Date
     ? row.receivedAt.toISOString()
@@ -131,18 +196,20 @@ export function buildCardPayload(row: CardRow, cardPrefix = ''): Record<string, 
   // Routing field is included only for recycling_help (where routing is
   // non-empty). Omitting it for other categories keeps the card compact.
   const fields: Array<{ name: string; value: string; inline: boolean }> = [
-    { name: 'Reply to', value: truncatePlain(fromLabel, MAX_EMBED_FIELD_VALUE), inline: false },
+    { name: 'Reply to', value: truncatePlain(defuse(fromLabel), MAX_EMBED_FIELD_VALUE), inline: false },
     { name: 'Category', value: row.category ?? 'other', inline: true },
     { name: 'Received', value: received, inline: true },
   ];
   if (row.routing) {
-    fields.push({ name: 'Routing', value: truncatePlain(row.routing, MAX_EMBED_FIELD_VALUE), inline: false });
+    fields.push({ name: 'Routing', value: truncatePlain(defuse(row.routing), MAX_EMBED_FIELD_VALUE), inline: false });
   }
-  fields.push({ name: 'Original email', value: snippetBlock, inline: false });
+  fields.push({ name: row.recycling ? 'Request' : 'Original email', value: snippetBlock, inline: false });
+  fields.push(...recyclingFields(row));
 
+  const title = cardTitle(row.subject, cardPrefix);
   const embed = {
-    title: cardTitle(row.subject, cardPrefix),
-    description: draftBlock,
+    title,
+    description: codeBlock(row.draftReply ?? '', descriptionBudget(title, fields), '*(no draft)*'),
     fields,
     color: 0x4f46e5, // indigo, just so cards are visually distinct from chat
   };
@@ -155,6 +222,8 @@ export function buildCardPayload(row: CardRow, cardPrefix = ''): Record<string, 
         style: BUTTON_STYLE_PRIMARY,
         label: BUTTON_LABEL_APPROVE,
         custom_id: buildCustomId('approve', row.id),
+        // Nothing to approve until Edit has written a reply.
+        ...(row.recycling && !row.draftReply ? { disabled: true } : {}),
       },
       {
         type: 2,
@@ -174,6 +243,7 @@ export function buildCardPayload(row: CardRow, cardPrefix = ''): Record<string, 
   return {
     embeds: [embed],
     components: [actionRow],
+    allowed_mentions: { parse: [] },
   };
 }
 
@@ -193,22 +263,22 @@ export function buildResolvedCardPayload(row: CardRow, outcome: 'sent' | 'sent_e
     const recipient = recipientDisplay({ replyTo: row.replyTo, fromAddr: row.fromAddr }, row.fromName);
     return recipient ?? `⚠️ no reply target (from=${row.fromAddr})`;
   })();
-  // Reserve headroom for the outcome line + separator above the draft so
-  // the combined description never exceeds MAX_EMBED_DESCRIPTION.
-  const draftBlock = codeBlock(row.draftReply ?? '', MAX_EMBED_DESCRIPTION - 100, '*(no draft)*');
   const snippetBlock = codeBlock(row.bodySnippet ?? '', MAX_EMBED_FIELD_VALUE, '*(no content)*');
 
   const fields: Array<{ name: string; value: string; inline: boolean }> = [
-    { name: 'Reply to', value: truncatePlain(fromLabel, MAX_EMBED_FIELD_VALUE), inline: false },
+    { name: 'Reply to', value: truncatePlain(defuse(fromLabel), MAX_EMBED_FIELD_VALUE), inline: false },
     { name: 'Category', value: row.category ?? 'other', inline: true },
   ];
   if (row.routing) {
-    fields.push({ name: 'Routing', value: truncatePlain(row.routing, MAX_EMBED_FIELD_VALUE), inline: false });
+    fields.push({ name: 'Routing', value: truncatePlain(defuse(row.routing), MAX_EMBED_FIELD_VALUE), inline: false });
   }
-  fields.push({ name: 'Original email', value: snippetBlock, inline: false });
+  fields.push({ name: row.recycling ? 'Request' : 'Original email', value: snippetBlock, inline: false });
 
+  const title = cardTitle(row.subject, cardPrefix);
+  // Headroom for the outcome line above the draft.
+  const draftBlock = codeBlock(row.draftReply ?? '', descriptionBudget(title, fields) - 100, '*(no draft)*');
   const embed = {
-    title: cardTitle(row.subject, cardPrefix),
+    title,
     description: `${outcomeText}\n\n${draftBlock}`,
     fields,
     color: outcome === 'send_failed' ? 0xb91c1c : 0x16a34a,

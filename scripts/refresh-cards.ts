@@ -26,6 +26,7 @@ import { createInterface } from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
 import { and, eq, isNotNull } from 'drizzle-orm';
 import { getDb } from '../lib/db.js';
+import { isRecyclingInfo } from '../lib/recycling/form.js';
 import { emailQueue } from '../db/schema.js';
 import { editCard, buildCardPayload } from '../lib/discord/rest.js';
 import { getDiscordEnv } from '../types/env.js';
@@ -51,6 +52,7 @@ async function main() {
       receivedAt: emailQueue.receivedAt,
       discordMessageId: emailQueue.discordMessageId,
       routingLabel: emailQueue.routingLabel,
+      locationHint: emailQueue.locationHint,
     })
     .from(emailQueue)
     .where(and(eq(emailQueue.status, 'pending'), isNotNull(emailQueue.discordMessageId)));
@@ -92,6 +94,7 @@ async function main() {
         bodySnippet: r.bodySnippet,
         receivedAt: r.receivedAt,
         routing: r.routingLabel,
+        recycling: isRecyclingInfo(r.locationHint) ? r.locationHint : null,
       });
       await editCardWithRetry(DISCORD_CHANNEL_ID, r.discordMessageId as string, payload);
       console.log(`  refreshed: ${r.id} -> msg ${r.discordMessageId}`);

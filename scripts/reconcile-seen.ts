@@ -40,6 +40,8 @@ const MARK_BATCH = 500;
 // / DMARC_MARK_READ).
 const PREFILTER_SKIP_REASONS = [
   'recycling_form_make_handled',
+  'recycling_form_spam',
+  'recycling_form_answered',
   'newsletter',
   'dmarc_report',
 ];
@@ -88,6 +90,8 @@ async function main() {
         inArray(emailQueue.category, [...categoryMarkRead]),
         // Avoid double-counting rows already pulled by the pre-filter query.
         ne(emailQueue.skipReason, 'recycling_form_make_handled'),
+        ne(emailQueue.skipReason, 'recycling_form_spam'),
+        ne(emailQueue.skipReason, 'recycling_form_answered'),
         ne(emailQueue.skipReason, 'newsletter'),
         ne(emailQueue.skipReason, 'dmarc_report'),
       ));
