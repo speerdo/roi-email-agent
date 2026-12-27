@@ -61,6 +61,7 @@ async function main() {
         snippet: r.bodySnippet ?? '',
       }, brand), {
         // Only the cleaned body is stored on the row.
+        from: r.fromAddr,
         subject: r.subject ?? '',
         body: r.bodySnippet ?? '',
         cleaned: r.bodySnippet ?? '',

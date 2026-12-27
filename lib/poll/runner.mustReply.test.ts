@@ -23,15 +23,15 @@ vi.mock('../gemini/index.js', () => ({ classifyAndDraft: (...args: unknown[]) =>
 const { parseClassifyResult } = await vi.importActual<typeof import('../gemini/index.js')>('../gemini/index.js');
 
 import { processMessage, type RoutingPolicy } from './runner.js';
-import { UNREADABLE_DRAFT } from '../brands/mustReply.js';
+import { NEUTRAL_DRAFT } from '../brands/mustReply.js';
 import { newRunSummary } from '../logging.js';
 import { YIELDTOFREEDOM_BRAND } from '../brands/yieldtofreedom.js';
 import type { FetchedMessage } from '../imap.js';
 
-const message = (subject: string, body: string): FetchedMessage => ({
+const message = (subject: string, body: string, fromAddr: string): FetchedMessage => ({
   uid: 3,
   messageId: '<a@example.com>',
-  fromAddr: 'notify@web3forms.com',
+  fromAddr,
   fromName: 'Notifications',
   replyTo: 'pat@example.com',
   subject,
@@ -50,10 +50,10 @@ const policy: RoutingPolicy = (ctx) =>
     ? { status: 'pending', markRead: false, cardAction: 'post' }
     : { status: 'skipped', markRead: true, cardAction: 'skip', skipReason: 'spam' };
 
-const run = async (body: string) => {
-  const post = vi.fn(async () => {});
+const run = async (body: string, subject = 'Yield to Freedom contact form', from = 'notify@web3forms.com') => {
+  const post = vi.fn<(ctx: { bodySnippet: string }) => Promise<void>>(async () => {});
   const result = await processMessage(
-    message('Yield to Freedom contact form', body),
+    message(subject, body, from),
     {} as never,
     'INBOX',
     policy,
@@ -86,6 +86,20 @@ describe('Yield to Freedom must-reply mail in the poll', () => {
     expect(result.markRead).toBe(false);
     expect(inserted[0]).toMatchObject({ category: 'privacy_request', status: 'pending' });
     expect(String(inserted[0]?.bodySnippet)).toContain('please delete my data');
+    expect(post.mock.calls[0]?.[0].bodySnippet).toContain('please delete my data');
+  });
+
+  it('reads the subject line of a long message', async () => {
+    const { post } = await run(padding, 'Unsubscribe', 'sam@example.com');
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(inserted[0]).toMatchObject({ category: 'newsletter_help', status: 'pending' });
+  });
+
+  it('cards a long contact form message the model calls spam', async () => {
+    const { result, post } = await run(`name : Pat\nemail : pat@example.com\nmessage : ${padding}`);
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(result.markRead).toBe(false);
+    expect(inserted[0]).toMatchObject({ category: 'other', status: 'pending', draftReply: NEUTRAL_DRAFT });
   });
 
   it.each(['', 'Sorry, I cannot do that.'])('cards an unreadable model reply: %j', async (raw) => {
@@ -97,7 +111,7 @@ describe('Yield to Freedom must-reply mail in the poll', () => {
       category: 'other',
       shouldReply: true,
       status: 'pending',
-      draftReply: UNREADABLE_DRAFT,
+      draftReply: NEUTRAL_DRAFT,
     });
   });
 
@@ -117,7 +131,7 @@ describe('Yield to Freedom must-reply mail in the poll', () => {
 
   it('still skips ordinary spam', async () => {
     const pitch = 'Buy our backlinks and watch your pages climb the rankings. '.repeat(8);
-    const { result, post } = await run(`message : ${pitch}\nClick here to unsubscribe.`);
+    const { result, post } = await run(`${pitch}\nClick here to unsubscribe.`, 'Offer', 'sam@example.com');
     expect(post).not.toHaveBeenCalled();
     expect(result.markRead).toBe(true);
     expect(updated[0]).toMatchObject({ status: 'skipped', skipReason: 'spam' });

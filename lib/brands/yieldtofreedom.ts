@@ -93,7 +93,8 @@ const PRIVACY_PATTERNS: readonly RegExp[] = [
   rx(String.raw`\b(?:stop|don't|do not|(?:don't|do not) want you to) (?:keeping|keep|storing|store|holding|hold|sharing|share|processing|process|using|use) my (?:${DATA}|e-?mail|address|name)\b`),
 ];
 
-const PRIVACY_SUBJECT_PATTERNS: readonly RegExp[] = [/\b(?:delet\w*|erase)\b/i, rx(MY_STORED)];
+/** The verb has to open the subject: "Your mailbox will be deleted" is phishing. */
+const PRIVACY_SUBJECT_PATTERNS: readonly RegExp[] = [/^(?:re: *)?(?:please )?(?:delete|erase)\b/i, rx(MY_STORED)];
 
 /** A short message can't be a marketing footer, so naming the subject is
  *  enough. It only matters for mail the model would otherwise drop. */
@@ -320,6 +321,8 @@ location/items/help_type fields.`,
     'spam',
     'other',
   ],
+
+  contactFormSubject: 'Yield to Freedom contact form',
 
   // These requests must reach a person. The model's category is enough; the
   // patterns catch mail it filed elsewhere (lib/brands/mustReply.ts).

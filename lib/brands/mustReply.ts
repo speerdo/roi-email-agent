@@ -3,11 +3,15 @@
 // Some requests (a privacy request, a newsletter problem) must never be dropped
 // because the model called them spam or "no reply needed", or because it gave
 // no readable answer at all. A brand lists them in `mustReply`; this applies
-// that list to a classify result. A wrong match costs one tap on Reject, a
-// missed one costs a person who never hears back, so it errs towards a card.
+// that list to a classify result. Word lists can't cover how people write, so
+// for such a brand a short note or a contact form message gets a card as well.
+// A wrong match costs one tap on Reject, a missed one costs a person who never
+// hears back, so it errs towards a card.
 
 import type { BrandProfile } from './types.js';
 import type { ClassifyResult } from '../gemini/index.js';
+import { stripQuoted } from '../mail/clean.js';
+import { linksElsewhere } from '../mail/links.js';
 
 /** A message this short is something a person typed, not a marketing footer. */
 export const BRIEF_MAX_CHARS = 300;
@@ -16,10 +20,12 @@ const SCAN_MAX_CHARS = 100_000;
 /** How much of the card's copy of the email a reviewer can see. */
 const CARD_VISIBLE_CHARS = 900;
 
-/** Used when the model's answer can't be read and nothing else matched. */
-export const UNREADABLE_DRAFT = 'Thanks for writing. We have your message and a person will review it.';
+/** Used for a card that no request wording explains. */
+export const NEUTRAL_DRAFT = 'Thanks for writing. We have your message and a person will review it.';
 
 export interface MustReplyMail {
+  /** The sending address. */
+  from: string;
   subject: string;
   /** The whole body, before cleanBody() strips and truncates it. */
   body: string;
@@ -91,6 +97,21 @@ function findRule(rules: NonNullable<BrandProfile['mustReply']>, mail: MustReply
   return undefined;
 }
 
+/** Web3Forms sent it under our form's subject. The "name :" and "message :"
+ *  lines prove nothing, as anyone can type them. */
+function isContactForm(brand: BrandProfile, mail: MustReplyMail): boolean {
+  const subject = brand.contactFormSubject?.toLowerCase();
+  return subject !== undefined && mail.subject.trim().toLowerCase() === subject && /@web3forms\.com$/i.test(mail.from);
+}
+
+/** A note a person probably typed: from our own form, or short, and in both
+ *  cases not linking anywhere but our site. */
+function looksTyped(brand: BrandProfile, mail: MustReplyMail): boolean {
+  const body = stripQuoted(mail.body);
+  const short = typedPart(body).replace(/\s+/g, ' ').trim().length <= BRIEF_MAX_CHARS;
+  return (short || isContactForm(brand, mail)) && !linksElsewhere(body, brand.domain);
+}
+
 /**
  * Force a card for mail a person must see. Brands without rules get the result
  * back unchanged.
@@ -106,7 +127,10 @@ export function applyMustReply(brand: BrandProfile, result: ClassifyResult, mail
 
   if (!hit) {
     // No answer to trust, so a person decides.
-    return result.unreadable ? { ...result, should_reply: true, draft_reply: UNREADABLE_DRAFT } : result;
+    if (result.unreadable) return { ...result, should_reply: true, draft_reply: NEUTRAL_DRAFT };
+    if (carded || !looksTyped(brand, mail)) return result;
+    // It would be dropped, but a person probably wrote it.
+    return { ...result, category: 'other', should_reply: true, draft_reply: result.draft_reply.trim() || NEUTRAL_DRAFT };
   }
 
   // An empty draft can't be approved, so there is always something to send.

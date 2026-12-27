@@ -173,10 +173,26 @@ request (`lib/brands/mustReply.ts`, patterns in the brand file):
   the email, the matched words are put at the top of it.
 - Wording of a request counts anywhere. Loose words ("unsubscribe", "data",
   "remove") count in a short message (300 characters of typed text) and, a
-  narrower set, in the subject, so that the footer of a long marketing email
-  does not make a card. It errs towards a card.
-- Wording can still be missed in a long message. The daily inbox scan lists
-  skipped mail.
+  narrower set, in the subject ("delete" and "erase" only as its first word), so
+  that the footer of a long marketing email does not make a card.
+
+Word lists can't cover how people write, so when no wording matched and the model
+would still drop the mail, it gets a card with a neutral draft in either case:
+
+- **Short mail:** the typed text is 300 characters or less. Quoted history does
+  not count, nor do the contact form's `name` and `email` lines.
+- **Contact form:** it came from the site's own form (a `@web3forms.com` sender
+  and the subject `Yield to Freedom contact form`), at any length. The `name :`
+  and `message :` lines alone prove nothing, as anyone can type them.
+
+Neither applies to a message that links somewhere else (`lib/mail/links.ts`).
+Links typed without `http` or `www` count. Email addresses, a missed space
+(`Thanks.Please`) and yieldtofreedom.com itself do not, and anything doubtful
+counts as no link. The cost is one Reject for each short or form-sent spam
+without a link.
+
+A long email from anywhere else, in unusual wording, that the model also
+misfiles gets no card. The daily inbox scan lists it under Skipped.
 
 If the model's answer is empty or cannot be read, the mail gets a card with a
 neutral draft, whatever it says.

@@ -373,6 +373,7 @@ export async function processMessage(
   // Matched against the whole body: cleanBody() cuts at a "Thanks," line and at
   // 2000 characters, and a request can sit below either.
   classify = applyMustReply(brand, classify, {
+    from: msg.fromAddr,
     subject: msg.subject ?? '',
     body: msg.text || msg.textSnippet,
     cleaned: snippet,

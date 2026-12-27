@@ -96,6 +96,9 @@ export interface BrandProfile {
    *  Advantage noise that just gets marked read. */
   newsletterSubscribers: boolean;
   signature: BrandSignatureConfig;
+  /** The site's own Web3Forms contact form. For a `mustReply` brand, mail from
+   *  it gets a card at any length unless it links elsewhere. */
+  contactFormSubject?: string;
   /** Draft sign-off patterns the stripper drops from the END of a
    *  draft before the branded signature is appended (see
    *  lib/mail/signature.ts stripDraftSignoff). */

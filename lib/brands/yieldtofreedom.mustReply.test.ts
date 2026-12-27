@@ -3,10 +3,12 @@
 import { describe, it, expect } from 'vitest';
 import { DEFAULT_BRAND } from './index.js';
 import { YIELDTOFREEDOM_BRAND } from './yieldtofreedom.js';
-import { applyMustReply, BRIEF_MAX_CHARS, UNREADABLE_DRAFT } from './mustReply.js';
+import { applyMustReply, BRIEF_MAX_CHARS, NEUTRAL_DRAFT } from './mustReply.js';
 import { parseClassifyResult, type ClassifyResult } from '../gemini/index.js';
 import { cleanBody } from '../mail/clean.js';
 import { runPrefilters } from '../mail/prefilter.js';
+import { linksElsewhere } from '../mail/links.js';
+import { CARD, NO_CARD } from './yieldtofreedom.phrases.js';
 
 const YTF = YIELDTOFREEDOM_BRAND;
 
@@ -19,8 +21,12 @@ const result = (over: Partial<ClassifyResult> = {}): ClassifyResult => ({
 });
 
 /** The way the poll calls it: the whole body, plus what cleanBody() keeps. */
-const apply = (over: Partial<ClassifyResult>, body: string, subject = 'Yield to Freedom contact form') =>
-  applyMustReply(YTF, result(over), { subject, body, cleaned: cleanBody(body) });
+const apply = (
+  over: Partial<ClassifyResult>,
+  body: string,
+  subject = 'Yield to Freedom contact form',
+  from = 'pat@example.com',
+) => applyMustReply(YTF, result(over), { from, subject, body, cleaned: cleanBody(body) });
 
 const form = (message: string) => `name : Pat Reader\nemail : pat@example.com\nmessage : ${message}`;
 
@@ -137,6 +143,13 @@ describe('a person asking is never dropped', () => {
     },
   );
 
+  it.each(['Your mailbox will be deleted', 'Final notice: account scheduled for deletion'])(
+    'does not take phishing subjects for a deletion request: %s',
+    (subject) => {
+      expect(apply({ category: 'spam' }, form(PADDING), subject).should_reply).toBe(false);
+    },
+  );
+
   it.each(['Unsubscribe', 'Delete my data', 'Remove me', 'Opt out', 'Stop'])(
     'reads a bare subject on a long message: %s',
     (subject) => {
@@ -235,6 +248,138 @@ describe('marketing footers make no card', () => {
   });
 });
 
+/** As the poll would see one of the review phrasings: form mail comes from
+ *  Web3Forms. */
+const review = ([subject, raw]: readonly [string, string], from: string) => {
+  const body = raw
+    .replace('__PITCH__', PITCH)
+    .replace(/__PAD(\d+)__/, (_, n: string) => 'This is more of the same story. '.repeat(Math.ceil(Number(n) / 32)));
+  const sender = subject === 'Yield to Freedom contact form' ? 'notify+abc123@web3forms.com' : 'pat@example.com';
+  return apply({ category: from }, body, subject, sender);
+};
+
+describe('phrasings from the reviews', () => {
+  it.each(CARD)('cards %j %j', (...mail) => {
+    for (const from of ['spam', 'other']) expect(review(mail, from), from).toMatchObject({ should_reply: true });
+  });
+
+  it.each(NO_CARD)('makes no card for %j', (...mail) => {
+    for (const from of ['spam', 'other']) {
+      expect(review(mail, from), from).toMatchObject({ category: from, should_reply: false });
+    }
+  });
+});
+
+// None of these words is in a list: only the shape of the mail cards them.
+const PLAIN = 'Hello, a note about the weather where I live.';
+const LONG_NOTE = 'The rain has not let up all week and the garden is mostly puddles. '.repeat(8);
+
+describe('a short note or a contact form message is never dropped', () => {
+  const FORM_SENDER = 'notify@web3forms.com';
+  const viaForm = (message: string, from = FORM_SENDER) =>
+    apply({ category: 'spam' }, form(message), 'Yield to Freedom contact form', from);
+
+  it('cards a short note with the neutral draft', () => {
+    for (const from of ['spam', 'other']) {
+      expect(apply({ category: from }, PLAIN, 'Hello')).toMatchObject({
+        category: 'other',
+        should_reply: true,
+        draft_reply: NEUTRAL_DRAFT,
+      });
+    }
+  });
+
+  it('cards a short subject with nothing in the body', () => {
+    expect(apply({ category: 'spam' }, '', 'Hello').should_reply).toBe(true);
+  });
+
+  it('reads a short reply without the history it quotes', () => {
+    const reply = `Right, that is all.\n\nOn Tue, 1 Dec 2026, someone <a@b.example> wrote:\n> ${LONG_NOTE}\n> https://cheapseo.example/x`;
+    expect(apply({ category: 'spam' }, reply, 'Re: Hello').should_reply).toBe(true);
+  });
+
+  it('leaves a long note that is not from the form', () => {
+    expect(apply({ category: 'spam' }, LONG_NOTE, 'Hello').should_reply).toBe(false);
+  });
+
+  it('cards a long form message with no link', () => {
+    expect(viaForm(LONG_NOTE)).toMatchObject({ category: 'other', should_reply: true, draft_reply: NEUTRAL_DRAFT });
+  });
+
+  it('cards a long form message that links to our own site', () => {
+    expect(viaForm(`${LONG_NOTE} I mean https://yieldtofreedom.com/stack-builder/ here.`).should_reply).toBe(true);
+  });
+
+  it.each([
+    'https://cheapseo.example/offer',
+    'https://yieldtofreedom.com.example.net/login',
+    'yieldtofreedom.com.example.net',
+  ])('leaves a long form message linking to %s', (link) => {
+    expect(viaForm(`${LONG_NOTE} See ${link} today.`).should_reply).toBe(false);
+  });
+
+  it('does not take copied form lines for the form', () => {
+    expect(viaForm(LONG_NOTE, 'sam@example.com').should_reply).toBe(false);
+  });
+
+  it('needs our form subject as well as the sender', () => {
+    expect(apply({ category: 'spam' }, form(LONG_NOTE), 'Partner inquiry', FORM_SENDER).should_reply).toBe(false);
+  });
+
+  it('leaves a short note that links elsewhere', () => {
+    expect(apply({ category: 'spam' }, 'Cheap links at cheapseo.example/offer', 'Hello').should_reply).toBe(false);
+  });
+
+  it('keeps the model category when the model already asked for a reply', () => {
+    const out = apply({ category: 'feedback', should_reply: true, draft_reply: 'Thanks.' }, PLAIN, 'Hello');
+    expect(out).toMatchObject({ category: 'feedback', draft_reply: 'Thanks.' });
+  });
+
+  it('changes nothing for a brand without rules', () => {
+    const input = result({ category: 'spam' });
+    const mail = { from: FORM_SENDER, subject: 'Hello', body: PLAIN, cleaned: PLAIN };
+    expect(applyMustReply(DEFAULT_BRAND, input, mail)).toBe(input);
+  });
+});
+
+describe('what counts as a link elsewhere', () => {
+  it.each([
+    'https://cheapseo.example/offer',
+    'http://cheapseo.com',
+    'www.cheapseo.com',
+    'cheapseo.example/offer',
+    'see cheapseo.com today',
+    'CHEAPSEO.COM',
+    'yieldtofreedom.com.example.net',
+    'https://yieldtofreedom.com.example.net',
+    'https://yieldtofreedom.com@cheapseo.example/',
+    'notyieldtofreedom.com',
+    'bit.ly/abc123',
+  ])('%s', (text) => {
+    expect(linksElsewhere(text, 'yieldtofreedom.com')).toBe(true);
+  });
+
+  it.each([
+    'email : pat@example.com',
+    'write to first.last@example.co.uk.',
+    'Thanks.Please reply',
+    'thanks.please reply',
+    'I like it.Com on, send it.',
+    'click the.link again',
+    'yieldtofreedom.com',
+    'www.yieldtofreedom.com',
+    'YieldToFreedom.com/grades',
+    'https://yieldtofreedom.com/compare/?a=b.',
+    '(see https://www.yieldtofreedom.com)',
+    'https://yieldtofreedom.com,then',
+    'e.g. version 1.5, U.S. funds and Node.js',
+    'the http: prefix and the www. prefix',
+    'a screenshot.png attached',
+  ])('not %s', (text) => {
+    expect(linksElsewhere(text, 'yieldtofreedom.com')).toBe(false);
+  });
+});
+
 describe('an unreadable model reply', () => {
   it.each(['', 'I cannot help with that.', '{"category": "spam",', '[]', '{"foo": 1}'])('is flagged: %j', (raw) => {
     expect(parseClassifyResult(raw).unreadable).toBe(true);
@@ -246,7 +391,7 @@ describe('an unreadable model reply', () => {
 
   it('gets a card with a neutral draft', () => {
     const out = apply({ unreadable: true }, form('Hello, a quick note.'));
-    expect(out).toMatchObject({ category: 'other', should_reply: true, draft_reply: UNREADABLE_DRAFT });
+    expect(out).toMatchObject({ category: 'other', should_reply: true, draft_reply: NEUTRAL_DRAFT });
   });
 
   it('still takes the category of a request it can recognise', () => {
@@ -257,12 +402,12 @@ describe('an unreadable model reply', () => {
 
   it('changes nothing for a brand without rules', () => {
     const input = result({ unreadable: true });
-    expect(applyMustReply(DEFAULT_BRAND, input, { subject: 'delete my data', body: '', cleaned: '' })).toBe(input);
+    expect(applyMustReply(DEFAULT_BRAND, input, { from: 'pat@example.com', subject: 'delete my data', body: '', cleaned: '' })).toBe(input);
   });
 });
 
 it('fallback drafts promise nothing and state no figure', () => {
-  for (const draft of [UNREADABLE_DRAFT, ...(YTF.mustReply ?? []).map((r) => r.fallbackDraft)]) {
+  for (const draft of [NEUTRAL_DRAFT, ...(YTF.mustReply ?? []).map((r) => r.fallbackDraft)]) {
     expect(draft).not.toMatch(/\d|on its way|shortly|soon|deleted|removed/i);
   }
 });
