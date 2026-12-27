@@ -20,11 +20,13 @@ import { ImapFlow } from 'imapflow';
 import { listBrands, type BrandProfile } from '../lib/brands/index.js';
 import {
   StateFileError,
+  appendUrlPasswords,
   collectInboxScan,
   errorMessage,
   exitCodeForReport,
   formatReportJson,
   formatReportText,
+  imapSearchSince,
   loadStateFile,
   markHandledInFile,
   nextStateAfterScan,
@@ -93,9 +95,10 @@ function parseArgs(argv: string[]): CliArgs {
 }
 
 function envSecrets(): string[] {
-  return ['EMAIL_PASS', 'DD_EMAIL_PASS', 'EBL_EMAIL_PASS', 'DATABASE_URL', 'EBL_DATABASE_URL']
+  const secrets = ['EMAIL_PASS', 'DD_EMAIL_PASS', 'EBL_EMAIL_PASS', 'DATABASE_URL', 'EBL_DATABASE_URL']
     .map((key) => process.env[key])
     .filter((value): value is string => typeof value === 'string' && value.length > 0);
+  return appendUrlPasswords(secrets, [process.env.DATABASE_URL, process.env.EBL_DATABASE_URL]);
 }
 
 function credentialsFor(brand: BrandProfile): { user: string; pass: string } | null {
@@ -259,7 +262,9 @@ async function readMailboxHeaders(
       }
       const lock = await client.getMailboxLock(path, { readOnly: true });
       try {
-        const found = await client.search({ since }, { uid: true });
+        // Pad the IMAP date search by one day; buildReport applies the exact
+        // timestamp cutoff (SINCE is date-only and can disagree on timezone).
+        const found = await client.search({ since: imapSearchSince(since) }, { uid: true });
         if (found === false || found === undefined) {
           throw new Error(`IMAP search failed for ${folder}`);
         }

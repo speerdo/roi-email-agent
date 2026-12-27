@@ -295,11 +295,28 @@ export function resolveSince(
   return new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
 }
 
+/**
+ * IMAP SEARCH SINCE is date-only (UTC date vs server-local date can miss
+ * messages near midnight), so search from one day earlier and let
+ * buildReport apply the exact timestamp cutoff.
+ */
+export function imapSearchSince(since: Date): Date {
+  return new Date(since.getTime() - 24 * 60 * 60 * 1000);
+}
+
 // ---- Masking / redaction --------------------------------------------------
 
-const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g;
-const ENCODED_EMAIL_RE = /([A-Za-z0-9._%+-]+)(?:%2540|%40)([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/gi;
-const LINK_RE = /\b(?:https?:\/\/|www\.|mailto:)[^\s<>"'`]+/gi;
+// Bounded local/domain parts plus a leading boundary keep these linear on
+// long runs of letters (a long run is one candidate, not one per character).
+const EMAIL_LOCAL = String.raw`[A-Za-z0-9._%+-]{1,64}`;
+const EMAIL_DOMAIN = String.raw`[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){1,8}`;
+const EMAIL_ADDR = String.raw`${EMAIL_LOCAL}@${EMAIL_DOMAIN}`;
+const EMAIL_RE = new RegExp(String.raw`(?<![A-Za-z0-9._%+-])${EMAIL_ADDR}`, 'g');
+const ENCODED_EMAIL_RE = new RegExp(
+  String.raw`(?<![A-Za-z0-9._%+-])(${EMAIL_LOCAL})(?:%2540|%40)(${EMAIL_DOMAIN})`,
+  'gi',
+);
+const LINK_RE = /\b(?:https?:\/\/|www\.|mailto:)[^\s<>"'`]{1,4096}/gi;
 
 /**
  * Mask every email address: `jane.doe@example.com` -> `ja***@example.com`.
@@ -328,16 +345,24 @@ export function stripLinkQueries(input: string): string {
   });
 }
 
-// A code-shaped token: at least one digit, 1-8 alphanumerics (optionally
-// hyphenated) or separated digit groups.
-const CODE_TOKEN = String.raw`(?:\d{3}[ -]\d{3,4}|[A-Za-z]{2,4}[ -]\d{3,6}|(?=[A-Za-z0-9-]*\d)[A-Za-z0-9]{1,8}(?:-[A-Za-z0-9]{3,8})?)(?![A-Za-z0-9])`;
+// A code-shaped token: up to 10 characters, at least one digit, optionally
+// hyphenated or in space/dash-separated groups. Bounded lookaround + leading
+// boundary keep matching linear and prevent partial masks of longer runs.
+const CODE_TOKEN = String.raw`(?<![A-Za-z0-9-])(?=[A-Za-z0-9-]{1,10}(?![A-Za-z0-9-]))(?:\d{3}[ -]\d{3,4}|[A-Za-z]{2,4}[ -]\d{3,6}|(?=[A-Za-z0-9-]{0,10}\d)[A-Za-z0-9]{1,10}(?:-[A-Za-z0-9]{3,8})?)(?![A-Za-z0-9])`;
 const CODE_NOUN = String.raw`(?:code|pin|passcode|otp)`;
+const CODE_WS = String.raw`[ \t]{1,16}`;
 // Verbs/nouns like verify, access, reset and security only count when a code
 // noun sits beside them ("verify code 1234", NOT "verify 217-555-0142").
-const CODE_CONTEXT = String.raw`(?:\b(?:login|log[ -]?in|sign[ -]?in|verification|verify|security|one[ -]?time|authentication|auth|reset|confirmation|access|2fa|two[ -]?factor)\s+${CODE_NOUN}\b|\b(?:confirmation|verification)\s+number\b|\b${CODE_NOUN}\b)`;
-const CODE_RE = new RegExp(`(${CODE_CONTEXT})(\\s*(?:is|are)?\\s*[:#-]?\\s*)(${CODE_TOKEN})`, 'gi');
+const CODE_CONTEXT = String.raw`(?:\b(?:login|log[ -]?in|sign[ -]?in|verification|verify|security|one[ -]?time|authentication|auth|reset|confirmation|access|2fa|two[ -]?factor)${CODE_WS}${CODE_NOUN}\b|\b(?:confirmation|verification)${CODE_WS}number\b|\b${CODE_NOUN}\b)`;
+// Separator alternatives are bounded and disjoint (no adjacent \s* runs).
+const CODE_SEP = String.raw`(?:${CODE_WS}(?:is|are)${CODE_WS}|[ \t]{0,16}[:#-][ \t]{0,16}|[ \t]{0,16})`;
+const CODE_RE = new RegExp(`(${CODE_CONTEXT})(${CODE_SEP})(${CODE_TOKEN})`, 'gi');
 const CODE_FIRST_RE = new RegExp(
-  `(${CODE_TOKEN})(\\s+is\\s+(?:your|the)\\s+(?:[A-Za-z0-9-]+\\s+){0,3}?${CODE_NOUN}\\b)`,
+  `(${CODE_TOKEN})(${CODE_WS}is${CODE_WS}(?:your|the)${CODE_WS}(?:[A-Za-z0-9-]{1,64}${CODE_WS}){0,3}?${CODE_NOUN}\\b)`,
+  'gi',
+);
+const ENTER_RE = new RegExp(
+  `(\\b(?:enter|type|paste|use)${CODE_WS})(${CODE_TOKEN})(${CODE_WS}(?:to${CODE_WS})?(?:(?:sign|log)[ -]?in|verify)\\b)`,
   'gi',
 );
 const BARE_CODE_CONTEXT_RE = /^(?:code|pin|passcode|otp)$/i;
@@ -370,11 +395,35 @@ export function maskLoginCodes(input: string): string {
     NON_CODE_PHRASE_RE.test(match) ? match : `<code>${rest}`,
   );
   // "Enter 482 913 to sign in" / "Type ABC-1234 to verify" — code first, verb after.
-  const enterRe = new RegExp(
-    `(\\b(?:enter|type|paste|use)\\s+)(${CODE_TOKEN})(\\s+(?:to\\s+)?(?:(?:sign|log)[ -]?in|verify)\\b)`,
-    'gi',
-  );
-  return codeFirst.replace(enterRe, (_match, lead: string, _code: string, trail: string) => `${lead}<code>${trail}`);
+  return codeFirst.replace(ENTER_RE, (_match, lead: string, _code: string, trail: string) => `${lead}<code>${trail}`);
+}
+
+/**
+ * Add embedded URL passwords (raw and percent-decoded) to a secrets list.
+ * Unparseable URLs are ignored so callers can pass env values defensively.
+ */
+export function appendUrlPasswords(
+  secrets: string[],
+  urls: readonly (string | undefined)[],
+): string[] {
+  for (const raw of urls) {
+    if (!raw) continue;
+    try {
+      const url = new URL(raw);
+      const password = url.password;
+      if (!password) continue;
+      secrets.push(password);
+      try {
+        const decoded = decodeURIComponent(password);
+        if (decoded && decoded !== password) secrets.push(decoded);
+      } catch {
+        /* malformed percent escape: keep the raw password only */
+      }
+    } catch {
+      /* not a parseable URL: carry on without crashing */
+    }
+  }
+  return secrets;
 }
 
 /** Remove secrets, connection strings and credential-like assignments. */
@@ -389,15 +438,18 @@ export function redactSecrets(input: string, secrets: readonly string[] = []): s
     if (encoded !== value) out = out.split(encoded).join('[redacted]');
   }
   out = out.replace(
-    /\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss):\/\/[^\s"'<>]+/gi,
+    /\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss):\/\/[^\s"'<>]{1,4096}/gi,
+    '[redacted]',
+  );
+  // A URL login only counts before the first `/` of the host part: userinfo
+  // cannot contain `/`, so `https://example.com/u/12:jane@example.com` is not
+  // treated as credentials (the address is masked by maskEmails instead).
+  out = out.replace(
+    /\b(?:https?|ftp|smtp|smtps|imap|imaps):\/\/[^\s"'<>/@:]{1,128}:[^\s"'<>/@]{0,128}@[^\s"'<>]{1,4096}/gi,
     '[redacted]',
   );
   out = out.replace(
-    /\b(?:https?|ftp|smtp|smtps|imap|imaps):\/\/[^\s"'<>]*:[^\s"'<>@/]*@[^\s"'<>]+/gi,
-    '[redacted]',
-  );
-  out = out.replace(
-    /\b(?:password|passwd|pwd|pass|secret|api[_-]?key|token)\s*[:=]\s*[^\s,;]+/gi,
+    /\b(?:password|passwd|pwd|pass|secret|api[_-]?key|token)[ \t]{0,16}[:=][ \t]{0,16}[^\s,;]{1,512}/gi,
     '[redacted]',
   );
   return out;
@@ -411,10 +463,22 @@ export function shortenText(input: string, max = 160): string {
   return `${flat.slice(0, max - 1).trimEnd()}…`;
 }
 
+const MAX_MASK_INPUT = 8000;
+
+/** Collapse whitespace, then cap at 8,000 chars without cutting a word in half. */
+export function capForMask(input: string): string {
+  const flat = input.replace(/\s+/g, ' ').trim();
+  if (flat.length <= MAX_MASK_INPUT) return flat;
+  const slice = flat.slice(0, MAX_MASK_INPUT);
+  const lastSpace = slice.lastIndexOf(' ');
+  return lastSpace > 0 ? slice.slice(0, lastSpace) : '[text too long]';
+}
+
 /** Mask links, codes and addresses; redact secrets and connection strings. */
 export function maskText(input: string, secrets: readonly string[] = []): string {
   if (!input) return '';
-  let out = redactSecrets(input, secrets);
+  let out = capForMask(input);
+  out = redactSecrets(out, secrets);
   out = stripLinkQueries(out);
   out = maskEmails(out);
   out = maskLoginCodes(out);
@@ -510,14 +574,37 @@ export function normalizeMessageId(id: string | null | undefined): string {
   return id.trim().replace(/^<+/, '').replace(/>+$/, '').trim().toLowerCase();
 }
 
+// Must match lib/poll/runner.ts fallbackMessageId(): ROI keeps the original
+// `no-message-id:<uid>` form; other brands namespace by brand so UIDs from
+// different mailboxes never collide.
+export function fallbackMessageId(brand: string, uid: number): string {
+  return brand === 'roi' ? `no-message-id:${uid}` : `no-message-id:${brand}:${uid}`;
+}
+
 function headerMessageKey(h: MailboxHeader): string {
   const id = normalizeMessageId(h.messageId);
-  return id || `no-message-id:${h.uid}`;
+  return id || fallbackMessageId(h.brand, h.uid);
 }
 
 function headerBase(h: MailboxHeader): string {
   const id = normalizeMessageId(h.messageId);
   return sha256Hex(id || `no-message-id:${h.brand}:${h.folder}:${h.uid}`);
+}
+
+/**
+ * Count an item as handled when a stored key is an exact key or a prefix of
+ * the item's full base (id / sha256 hash) at least as long as the item's
+ * current key. A shorter stored key must not match, because it could hide the
+ * wrong item.
+ */
+export function isHandledKey(state: InboxScanState, key: string, base: string): boolean {
+  if (Object.prototype.hasOwnProperty.call(state.handled, key)) return true;
+  if (!base) return false;
+  for (const stored of Object.keys(state.handled)) {
+    if (stored.length < key.length) continue;
+    if (base.startsWith(stored)) return true;
+  }
+  return false;
 }
 
 const KEY_LENGTHS = [8, 12, 16, 24, 32, 48, 64] as const;
@@ -561,27 +648,40 @@ export function assignKeys(bases: readonly string[]): string[] {
 
 // ---- Bounce helpers -------------------------------------------------------
 
+const EXTRACT_MAX = 8000;
+
+/** Cap bounce-text input while keeping its line breaks intact. */
+function capKeepLines(text: string, max = EXTRACT_MAX): string {
+  return text.length > max ? text.slice(0, max) : text;
+}
+
+const FAILED_ADDRESS_PATTERNS: readonly RegExp[] = [
+  new RegExp(`Final-Recipient:[ \\t]{0,16}(?:rfc822[ \\t]{0,8};[ \\t]{0,8})?<?(${EMAIL_ADDR})>?`, 'i'),
+  new RegExp(`X-Failed-Recipients:[ \\t]{0,16}<?(${EMAIL_ADDR})>?`, 'i'),
+  new RegExp(`mailto:(${EMAIL_ADDR})`, 'i'),
+  new RegExp(`<(${EMAIL_ADDR})>`),
+];
+const BARE_EMAIL_RE = new RegExp(String.raw`(?<![A-Za-z0-9._%+-])(${EMAIL_ADDR})`);
+const BOUNCE_DIAG_RE = /Diagnostic-Code:[ \t]{0,16}([^\r\n]{1,512})/i;
+const BOUNCE_STATUS_RE = /\b(5\d\d[ .-][\w .-]{2,80})/;
+
 export function extractFailedAddress(text: string | null | undefined): string | null {
   if (!text) return null;
-  const patterns: readonly RegExp[] = [
-    /Final-Recipient:\s*(?:rfc822\s*;\s*)?<?([^\s<>@,;"]+@[^\s<>@,;"]+)>?/i,
-    /X-Failed-Recipients:\s*<?([^\s<>@,;"]+@[^\s<>@,;"]+)>?/i,
-    /mailto:([^\s<>@,;"?]+@[^\s<>@,;"]+)/i,
-    /<([^\s<>@,;"]+@[^\s<>@,;"]+)>/,
-  ];
-  for (const re of patterns) {
-    const m = re.exec(text);
+  const capped = capKeepLines(text);
+  for (const re of FAILED_ADDRESS_PATTERNS) {
+    const m = re.exec(capped);
     if (m?.[1]) return m[1].replace(/[.,;:]+$/, '').trim();
   }
-  const bare = /([A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/.exec(text);
+  const bare = BARE_EMAIL_RE.exec(capped);
   return bare?.[1] ?? null;
 }
 
 export function extractBounceReason(text: string | null | undefined): string | null {
   if (!text) return null;
-  const diag = /Diagnostic-Code:\s*([^\r\n]+)/i.exec(text);
+  const capped = capKeepLines(text);
+  const diag = BOUNCE_DIAG_RE.exec(capped);
   if (diag?.[1]) return diag[1].trim().slice(0, 160);
-  const status = /\b(5\d\d[ .-][\w .-]{2,80})/.exec(text);
+  const status = BOUNCE_STATUS_RE.exec(capped);
   if (status?.[1]) return status[1].trim().slice(0, 160);
   return null;
 }
@@ -819,9 +919,6 @@ export function buildReport(input: BuildReportInput): ScanReport {
   const headerKeys = allKeys.slice(queueBases.length, queueBases.length + headerBases.length);
   const claimKeys = allKeys.slice(queueBases.length + headerBases.length);
 
-  const isHandled = (key: string): boolean =>
-    Object.prototype.hasOwnProperty.call(state.handled, key);
-
   const directoryUpdates: DirectoryUpdateItem[] = [];
   const waiting: WaitingItem[] = [];
   const failed: FailedItem[] = [];
@@ -836,7 +933,7 @@ export function buildReport(input: BuildReportInput): ScanReport {
     const row = queueRows[i];
     if (!row) continue;
     const key = queueKeys[i] ?? '';
-    if (isHandled(key)) continue;
+    if (isHandledKey(state, key, queueBases[i] ?? '')) continue;
 
     const brand = row.brand || 'roi';
     const status = row.status ?? 'unknown';
@@ -938,11 +1035,16 @@ export function buildReport(input: BuildReportInput): ScanReport {
         const candidates = sentRows
           .filter((entry) => recipientOf(entry.row) === target)
           .sort((a, b) => (b.time?.getTime() ?? 0) - (a.time?.getTime() ?? 0));
-        const beforeOrAtBounce = candidates.filter(
+        // Prefer a reply sent from the same brand's mailbox before falling
+        // back to another brand that wrote to the same address.
+        const sameBrand = candidates.filter((entry) => (entry.row.brand || 'roi') === brand);
+        const otherBrand = candidates.filter((entry) => (entry.row.brand || 'roi') !== brand);
+        const ordered = [...sameBrand, ...otherBrand];
+        const beforeOrAtBounce = ordered.filter(
           (entry) =>
             !entry.time || !receivedAt || entry.time.getTime() <= receivedAt.getTime() + 60_000,
         );
-        const match = beforeOrAtBounce[0] ?? candidates[0];
+        const match = beforeOrAtBounce[0] ?? ordered[0];
         if (match) {
           matchedReply = {
             key: match.key,
@@ -1000,7 +1102,7 @@ export function buildReport(input: BuildReportInput): ScanReport {
     const h = mailboxHeaders[i];
     if (!h) continue;
     const key = headerKeys[i] ?? '';
-    if (isHandled(key)) continue;
+    if (isHandledKey(state, key, headerBases[i] ?? '')) continue;
     const when = toDate(h.receivedAt);
     if (when && when.getTime() < since.getTime()) continue;
     const folder = (h.folder || '').toLowerCase();
@@ -1053,7 +1155,7 @@ export function buildReport(input: BuildReportInput): ScanReport {
       if (claim.status !== 'pending') continue;
       const when = toDate(claim.submitted_at);
       const key = claimKeys[i] ?? '';
-      if (isHandled(key)) continue;
+      if (isHandledKey(state, key, claimBases[i] ?? '')) continue;
       rows.push({
         key,
         id: claim.id,
@@ -1352,7 +1454,11 @@ export function formatReportText(report: ScanReport): string {
   };
 
   const inboxUnchecked = uncheckedIn('INBOX');
-  lines.push(`  INBOX not in the queue (${mb.inboxNotQueued.length}):`);
+  lines.push(
+    mb.queueChecked
+      ? `  INBOX not in the queue (${mb.inboxNotQueued.length}):`
+      : '  INBOX not in the queue (not checked):',
+  );
   if (!mb.queueChecked) lines.push('    not checked (queue database unavailable)');
   else if (mb.inboxNotQueued.length === 0 && inboxUnchecked.length === 0) lines.push('    (none)');
   else mb.inboxNotQueued.forEach(mailboxLine);

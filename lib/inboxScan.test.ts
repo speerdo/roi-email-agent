@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   StateFileError,
+  appendUrlPasswords,
   assignKeys,
   buildReport,
   collectInboxScan,
@@ -13,8 +14,11 @@ import {
   exitCodeForReport,
   extractBounceReason,
   extractFailedAddress,
+  fallbackMessageId,
   formatReportJson,
   formatReportText,
+  imapSearchSince,
+  isHandledKey,
   isNoReplyOrSocial,
   isSocialSenderDomain,
   loadStateFile,
@@ -25,6 +29,7 @@ import {
   maskText,
   nextStateAfterScan,
   parseSinceArg,
+  redactSecrets,
   resolveSince,
   sanitizeErrorText,
   stripLinkQueries,
@@ -170,6 +175,69 @@ describe('masking', () => {
     // "is your ZIP code" is still a ZIP code, not a login code.
     expect(maskText('62704 is your ZIP code')).toBe('62704 is your ZIP code');
     expect(maskText('Reset code: 482913')).toBe('Reset code: <code>');
+  });
+
+  it('masks codes up to 10 characters and does not split longer numbers', () => {
+    expect(maskText('1234567890 is your login code')).toBe('<code> is your login code');
+    expect(maskText('your code is 123456789')).toBe('your code is <code>');
+    expect(maskText('your code is 1234567890')).toBe('your code is <code>');
+    expect(maskText('12345678901 is your login code')).toBe('12345678901 is your login code');
+    // The phone/address/ZIP cases still survive.
+    expect(maskText('Please verify 217-555-0142 is our phone')).toBe(
+      'Please verify 217-555-0142 is our phone',
+    );
+    expect(maskText('123 Main St, Springfield, IL 62704')).toBe(
+      '123 Main St, Springfield, IL 62704',
+    );
+  });
+
+  it('only redacts URL logins before the first slash of the host part', () => {
+    expect(redactSecrets('https://example.com/u/12:jane@example.com')).toBe(
+      'https://example.com/u/12:jane@example.com',
+    );
+    expect(maskText('https://example.com/u/12:jane@example.com')).toBe(
+      'https://example.com/u/12:ja***@example.com',
+    );
+    expect(redactSecrets('https://user:pass@example.com/path')).toBe('[redacted]');
+  });
+
+  it('collapses whitespace and caps maskText at 8,000 chars on a word boundary', () => {
+    expect(maskText('a\n\n b\tc')).toBe('a b c');
+    expect(maskText('a'.repeat(9000))).toBe('[text too long]');
+    const capped = maskText('word '.repeat(2000));
+    expect(capped.length).toBeLessThanOrEqual(8000);
+    expect(capped.endsWith('word')).toBe(true);
+    // Never leaves half an address at the end: cut back to the space before it.
+    const cut = maskText(`${'x '.repeat(3999)}jane.doe@example.com`);
+    expect(cut.length).toBeLessThan(8000);
+    expect(cut).not.toContain('ja***');
+  });
+
+  it('does not backtrack on hostile text (each case under 250 ms)', () => {
+    const inputs = [
+      `code${' '.repeat(5000)}!`,
+      'a'.repeat(50000),
+      ':'.repeat(50000),
+      '1a-'.repeat(20000),
+    ];
+    for (const input of inputs) {
+      const started = performance.now();
+      maskText(input);
+      maskLoginCodes(input);
+      maskEmails(input);
+      redactSecrets(input);
+      extractFailedAddress(input);
+      extractBounceReason(input);
+      expect(performance.now() - started).toBeLessThan(250);
+    }
+  });
+
+  it('caps bounce extraction input while keeping line breaks', () => {
+    const text = `garbage\n${'x'.repeat(9000)}\nFinal-Recipient: rfc822; late@example.com`;
+    expect(extractFailedAddress(text)).toBeNull();
+    expect(extractBounceReason('Diagnostic-Code: smtp; 550 no\n' + 'x'.repeat(9000))).toBe(
+      'smtp; 550 no',
+    );
   });
 
   it('masks URL-encoded email addresses in links', () => {
@@ -589,6 +657,53 @@ describe('section 5: bounced replies', () => {
     expect(report.sections.bounces.items[0]?.matchedReply).toBeNull();
   });
 
+  it('prefers the same brand when matching a bounce to a sent reply', () => {
+    const roiSent = row({
+      id: '51000020-0000-4000-8000-000000000020',
+      brand: 'roi',
+      status: 'sent',
+      fromAddr: 'shared@example.com',
+      subject: 'Re: ROI reply',
+      updatedAt: '2026-12-20T09:00:00.000Z',
+      receivedAt: '2026-12-20T08:00:00.000Z',
+    });
+    const ddSent = row({
+      id: '51000021-0000-4000-8000-000000000021',
+      brand: 'downtowndry',
+      status: 'sent',
+      fromAddr: 'shared@example.com',
+      subject: 'Re: DD reply (newer)',
+      updatedAt: '2026-12-21T09:00:00.000Z',
+      receivedAt: '2026-12-21T08:00:00.000Z',
+    });
+    const roiBounce = row({
+      id: '52000020-0000-4000-8000-000000000024',
+      brand: 'roi',
+      status: 'skipped',
+      category: 'bounce',
+      skipReason: 'bounce',
+      fromAddr: 'mailer-daemon@example.com',
+      subject: 'ROI bounce',
+      bodySnippet: 'Final-Recipient: rfc822; shared@example.com',
+      receivedAt: '2026-12-22T09:00:00.000Z',
+    });
+    const ddBounce = row({
+      id: '52000021-0000-4000-8000-000000000025',
+      brand: 'downtowndry',
+      status: 'skipped',
+      category: 'bounce',
+      skipReason: 'bounce',
+      fromAddr: 'mailer-daemon@example.com',
+      subject: 'DD bounce',
+      bodySnippet: 'Final-Recipient: rfc822; shared@example.com',
+      receivedAt: '2026-12-22T09:05:00.000Z',
+    });
+    const report = reportWith({ queueRows: [roiSent, ddSent, roiBounce, ddBounce] });
+    const byKey = Object.fromEntries(report.sections.bounces.items.map((i) => [i.key, i]));
+    expect(byKey['52000020']?.matchedReply?.key).toBe('51000020');
+    expect(byKey['52000021']?.matchedReply?.key).toBe('51000021');
+  });
+
   it('uses the later of received_at and created_at for bounces too', () => {
     const bounce = row({
       id: '52000010-0000-4000-8000-000000000010',
@@ -707,6 +822,28 @@ describe('section 6: in the mailbox but not in the queue', () => {
     const handled = markHandled(emptyState(), key, 'already sorted', NOW);
     const report = reportWith({ mailboxHeaders: headers, state: handled });
     expect(report.sections.mailbox.inboxNotQueued).toHaveLength(0);
+  });
+
+  it('matches no-Message-ID rows using the runner fallback per brand', () => {
+    expect(fallbackMessageId('roi', 42)).toBe('no-message-id:42');
+    expect(fallbackMessageId('downtowndry', 42)).toBe('no-message-id:downtowndry:42');
+    expect(fallbackMessageId('ebikelocal', 42)).toBe('no-message-id:ebikelocal:42');
+
+    const queueRows = [
+      row({ id: '62000001-0000-4000-8000-000000000001', status: 'sent', messageId: 'no-message-id:42' }),
+      row({ id: '62000002-0000-4000-8000-000000000002', status: 'sent', brand: 'downtowndry', messageId: 'no-message-id:downtowndry:42' }),
+      row({ id: '62000003-0000-4000-8000-000000000003', status: 'sent', brand: 'ebikelocal', messageId: 'no-message-id:ebikelocal:42' }),
+      // Same UID in ROI as the Downtown Dry message below, but it is a different message.
+      row({ id: '62000004-0000-4000-8000-000000000004', status: 'sent', messageId: 'no-message-id:43' }),
+    ];
+    const headers = [
+      header({ uid: 42, brand: 'roi', folder: 'INBOX', messageId: null, subject: 'ROI no id' }),
+      header({ uid: 42, brand: 'downtowndry', folder: 'INBOX', messageId: null, subject: 'DD no id' }),
+      header({ uid: 42, brand: 'ebikelocal', folder: 'INBOX', messageId: null, subject: 'EBL no id' }),
+      header({ uid: 43, brand: 'downtowndry', folder: 'INBOX', messageId: null, subject: 'DD unqueued' }),
+    ];
+    const report = reportWith({ queueRows, mailboxHeaders: headers });
+    expect(report.sections.mailbox.inboxNotQueued.map((i) => i.subject)).toEqual(['DD unqueued']);
   });
 });
 
@@ -894,7 +1031,8 @@ describe('source failures and last-scan time', () => {
     expect(text).toContain('5. Bounced replies (not checked)');
     expect(text).not.toContain('1. Directory updates still open (0)');
     expect(text).not.toContain('5. Bounced replies (0)');
-    expect(text).toContain('INBOX not in the queue (0):\n    not checked (queue database unavailable)');
+    expect(text).toContain('  INBOX not in the queue (not checked):\n    not checked (queue database unavailable)');
+    expect(text).not.toContain('INBOX not in the queue (0)');
     // --json carries the same distinction.
     const parsed = JSON.parse(formatReportJson(report)) as ScanReport;
     expect(parsed.sections.directoryUpdates).toEqual({ checked: false, items: [] });
@@ -1091,6 +1229,78 @@ describe('keys and since', () => {
       queueRows: [row({ id: 'a1b2c3d4-0000-4000-8000-000000000001', receivedAt: '2026-12-20T10:00:00.000Z' })],
     });
     expect(waitingReport.sections.waiting.items[0]?.key).toBe('a1b2c3d4');
+  });
+
+  it('pads the IMAP search date by one day', () => {
+    expect(imapSearchSince(new Date('2026-12-20T00:00:00.000Z')).toISOString()).toBe(
+      '2026-12-19T00:00:00.000Z',
+    );
+    expect(imapSearchSince(new Date('2026-12-27T09:30:00.000Z')).toISOString()).toBe(
+      '2026-12-26T09:30:00.000Z',
+    );
+  });
+
+  it('adds raw and decoded URL passwords to the secret list, ignoring bad URLs', () => {
+    const secrets = appendUrlPasswords(['existing'], [
+      'postgres://user:p%40ss%20word@db.example.com/main',
+      'not a url',
+      undefined,
+      'postgres://user@host/db',
+    ]);
+    expect(secrets).toContain('existing');
+    expect(secrets).toContain('p%40ss%20word');
+    expect(secrets).toContain('p@ss word');
+    expect(secrets).toHaveLength(3);
+    expect(appendUrlPasswords([], ['not a url'])).toEqual([]);
+  });
+
+  it('counts a stored prefix key as handled only when it is at least as long as the current key', () => {
+    const base = 'abcdef12345678900000000000000001';
+    const longHandled = markHandled(emptyState(), 'abcdef123456', 'handled', NOW);
+    expect(isHandledKey(longHandled, 'abcdef12', base)).toBe(true);
+    const shortHandled = markHandled(emptyState(), 'abcdef12', 'handled', NOW);
+    // Current key lengthened to 12 after a clash: the 8-char stored key must not match.
+    expect(isHandledKey(shortHandled, 'abcdef123456', base)).toBe(false);
+    expect(isHandledKey(markHandled(emptyState(), 'abcdef129999', 'x', NOW), 'abcdef12', base)).toBe(
+      false,
+    );
+
+    // BuildReport: a long stored key survives key shrinkage.
+    const shrunk = reportWith({
+      queueRows: [
+        row({
+          id: 'aaaaaaaa1111-0000-4000-8000-000000000001',
+          status: 'pending',
+          receivedAt: '2026-12-20T10:00:00.000Z',
+        }),
+      ],
+      state: markHandled(emptyState(), 'aaaaaaaa1111', 'done', NOW),
+    });
+    expect(shrunk.sections.waiting.items).toHaveLength(0);
+
+    // BuildReport: a shorter stored key must not hide a lengthened item.
+    const clashRows = [
+      row({
+        id: 'abcdef12aaaa-0000-4000-8000-000000000001',
+        status: 'pending',
+        receivedAt: '2026-12-20T10:00:00.000Z',
+      }),
+      row({
+        id: 'abcdef12bbbb-0000-4000-8000-000000000002',
+        status: 'pending',
+        receivedAt: '2026-12-20T10:00:00.000Z',
+      }),
+    ];
+    const shorter = reportWith({ queueRows: clashRows, state: shortHandled });
+    expect(shorter.sections.waiting.items.map((i) => i.key)).toEqual([
+      'abcdef12aaaa',
+      'abcdef12bbbb',
+    ]);
+    const exactLong = reportWith({
+      queueRows: clashRows,
+      state: markHandled(emptyState(), 'abcdef12aaaa', 'done', NOW),
+    });
+    expect(exactLong.sections.waiting.items.map((i) => i.key)).toEqual(['abcdef12bbbb']);
   });
 
   it('resolves --since, then lastScan, then 7 days', () => {
