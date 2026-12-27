@@ -1,0 +1,98 @@
+# Inbox scan (REA-7)
+
+A read-only morning check for the three brand inboxes. It lists the things the
+Discord approval cards do not track: directory updates we asked for or
+promised (until someone marks them handled), stuck/failed rows, skipped mail
+worth a second look, bounced replies, mail in the mailbox that never reached
+the queue, and pending eBikeLocal shop claims.
+
+It sends no email and writes nothing to the database or the mailboxes. All
+database reads run in `sql.transaction([...], { readOnly: true })`; mailboxes
+are opened with `getMailboxLock(path, { readOnly: true })` and only headers are
+fetched.
+
+## Run
+
+```bash
+./node_modules/.bin/tsx scripts/inbox-scan.ts --state ~/.roi-inbox-scan.json
+./node_modules/.bin/tsx scripts/inbox-scan.ts --state ~/.roi-inbox-scan.json --since 2026-12-20 --json
+./node_modules/.bin/tsx scripts/inbox-scan.ts --state ~/.roi-inbox-scan.json --handled <key> --note "updated hours and phone"
+```
+
+- `--state <file>` is required. It is the only file the tool writes.
+- `--since YYYY-MM-DD` applies to sections 4–7. Sections 1–3 always show the
+  full backlog. Default: the state file's `lastScan`, or the last 7 days when
+  there is none.
+- `--json` prints the same masked report as JSON.
+- `--handled <key> [--note "…"]` marks one item done. It makes no network,
+  database or mailbox calls; it only updates the state file.
+
+Environment (loaded from `.env` when present):
+
+- `DATABASE_URL` — the main queue database (`email_queue`).
+- `EMAIL_IMAP_HOST` / `EMAIL_IMAP_PORT` — shared IMAP host/port (default 993).
+- `EMAIL_USER` / `EMAIL_PASS` (RecycleOldTech), `DD_EMAIL_USER` /
+  `DD_EMAIL_PASS` (DowntownDry), `EBL_EMAIL_USER` / `EBL_EMAIL_PASS`
+  (eBikeLocal) — one mailbox per brand.
+- `EBL_DATABASE_URL` — optional eBikeLocal database for section 7. When unset,
+  section 7 prints "not checked".
+
+No Gemini, SMTP, Discord or other credentials are used.
+
+## Sections (first section that fits wins; handled items disappear)
+
+1. **Directory updates still open** — queue rows in `FOLLOWUP_CATEGORIES` or
+   `listing_request`, plus any row whose `draft_reply` contains a listing
+   promise (`findListingPromise`). Every status is included, sent and skipped
+   too. An item stays here, however old, until marked handled — this is the
+   main point of the tool.
+2. **Waiting for a button** — `pending` rows older than 48 hours.
+3. **Failed** — `error` rows, and `sending` rows stuck for over 30 minutes,
+   with a shortened reason.
+4. **Skipped, worth a look** — `spam` and other `skipped` rows, excluding
+   newsletter, DMARC, bounce and `recycling_request` noise. For no-reply and
+   social senders only sender and subject are shown, never the body.
+5. **Bounced replies** — `bounce` rows, matched to the reply we sent when the
+   failed address can be found in the bounce text.
+6. **In the mailbox but not in the queue** — INBOX headers whose `Message-ID`
+   is not in `email_queue`, plus headers from Drafts and Spam. Headers only;
+   bodies are never fetched.
+7. **eBikeLocal shop claims** — `shop_claims` with `status='pending'` (and
+   `submitted_at` since the cutoff), showing `id, shop_id, claimant_role,
+   message, status, submitted_at`. Prints "not checked" when
+   `EBL_DATABASE_URL` is unset.
+
+## Masking
+
+Every displayed field is scrubbed before it reaches the report (text or
+JSON):
+
+- Email addresses become `ab***@example.com`, including inside bodies and
+  links.
+- Login/verification codes become `<code>`.
+- Query strings are dropped from links (`https://example.com/reset?token=…`
+  becomes `https://example.com/reset`).
+- Business phone numbers, street addresses and ZIP codes are kept readable so
+  corrections can be made.
+- Error text also has passwords, connection strings and credential-like
+  `password=…` strings redacted.
+
+## Keys and the state file
+
+Each item has a short stable key: the first 8 characters of a queue/claim row
+`id`, or the first 8 hex characters of a SHA-256 hash of a mailbox
+`Message-ID`. Keys lengthen only if two clash.
+
+The state file holds only `version`, `lastScan` and `handled` entries (key,
+date and optional note — notes are email-masked and capped). It is written via
+a temp file in the same directory followed by a rename. If it is damaged the
+tool stops with a clear message and refuses to overwrite it.
+
+## Exit codes
+
+- `0` — every source was checked; report is complete.
+- `2` — at least one source failed. The report prints
+  `COULD NOT CHECK <source>` (and still shows every source that succeeded),
+  the last-scan time is left unchanged, and the run is clearly marked
+  incomplete.
+- `1` — bad arguments, damaged state file, or a fatal write error.
