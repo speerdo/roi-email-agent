@@ -306,16 +306,14 @@ export function imapSearchSince(since: Date): Date {
 
 // ---- Masking / redaction --------------------------------------------------
 
-// Bounded local/domain parts plus a leading boundary keep these linear on
-// long runs of letters (a long run is one candidate, not one per character).
-const EMAIL_LOCAL = String.raw`[A-Za-z0-9._%+-]{1,64}`;
-const EMAIL_DOMAIN = String.raw`[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){1,8}`;
-const EMAIL_ADDR = String.raw`${EMAIL_LOCAL}@${EMAIL_DOMAIN}`;
+// The leading boundary is what keeps these linear on long runs of letters
+// (a long run is one candidate, not one per character). Local parts and
+// domain labels are deliberately unbounded: automated senders use long reply
+// addresses, and the boundary already prevents rescans from every position.
+const EMAIL_ADDR = String.raw`[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+`;
 const EMAIL_RE = new RegExp(String.raw`(?<![A-Za-z0-9._%+-])${EMAIL_ADDR}`, 'g');
-const ENCODED_EMAIL_RE = new RegExp(
-  String.raw`(?<![A-Za-z0-9._%+-])(${EMAIL_LOCAL})(?:%2540|%40)(${EMAIL_DOMAIN})`,
-  'gi',
-);
+const ENCODED_EMAIL_RE =
+  /(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+-]+)(?:%2540|%40)([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/gi;
 const LINK_RE = /\b(?:https?:\/\/|www\.|mailto:)[^\s<>"'`]{1,4096}/gi;
 
 /**
@@ -354,8 +352,9 @@ const CODE_WS = String.raw`[ \t]{1,16}`;
 // Verbs/nouns like verify, access, reset and security only count when a code
 // noun sits beside them ("verify code 1234", NOT "verify 217-555-0142").
 const CODE_CONTEXT = String.raw`(?:\b(?:login|log[ -]?in|sign[ -]?in|verification|verify|security|one[ -]?time|authentication|auth|reset|confirmation|access|2fa|two[ -]?factor)${CODE_WS}${CODE_NOUN}\b|\b(?:confirmation|verification)${CODE_WS}number\b|\b${CODE_NOUN}\b)`;
-// Separator alternatives are bounded and disjoint (no adjacent \s* runs).
-const CODE_SEP = String.raw`(?:${CODE_WS}(?:is|are)${CODE_WS}|[ \t]{0,16}[:#-][ \t]{0,16}|[ \t]{0,16})`;
+// Bounded, non-overlapping whitespace/punctuation groups: no adjacent \s*
+// runs, and allows "is:" / "is -" / "=" / "#" / "(" / "*" decorations.
+const CODE_SEP = String.raw`[ \t]{0,16}(?:(?:is|are)\b[ \t]{0,16})?(?:[:=#(*-]{1,3}[ \t]{0,16})?`;
 const CODE_RE = new RegExp(`(${CODE_CONTEXT})(${CODE_SEP})(${CODE_TOKEN})`, 'gi');
 const CODE_FIRST_RE = new RegExp(
   `(${CODE_TOKEN})(${CODE_WS}is${CODE_WS}(?:your|the)${CODE_WS}(?:[A-Za-z0-9-]{1,64}${CODE_WS}){0,3}?${CODE_NOUN}\\b)`,
@@ -656,10 +655,16 @@ function capKeepLines(text: string, max = EXTRACT_MAX): string {
 }
 
 const FAILED_ADDRESS_PATTERNS: readonly RegExp[] = [
-  new RegExp(`Final-Recipient:[ \\t]{0,16}(?:rfc822[ \\t]{0,8};[ \\t]{0,8})?<?(${EMAIL_ADDR})>?`, 'i'),
-  new RegExp(`X-Failed-Recipients:[ \\t]{0,16}<?(${EMAIL_ADDR})>?`, 'i'),
-  new RegExp(`mailto:(${EMAIL_ADDR})`, 'i'),
-  new RegExp(`<(${EMAIL_ADDR})>`),
+  new RegExp(
+    `Final-Recipient:[ \\t]{0,16}(?:rfc822[ \\t]{0,8};[ \\t]{0,8})?<?(?<![A-Za-z0-9._%+-])(${EMAIL_ADDR})>?`,
+    'i',
+  ),
+  new RegExp(
+    `X-Failed-Recipients:[ \\t]{0,16}<?(?<![A-Za-z0-9._%+-])(${EMAIL_ADDR})>?`,
+    'i',
+  ),
+  new RegExp(`mailto:(?<![A-Za-z0-9._%+-])(${EMAIL_ADDR})`, 'i'),
+  new RegExp(`<(?<![A-Za-z0-9._%+-])(${EMAIL_ADDR})>`),
 ];
 const BARE_EMAIL_RE = new RegExp(String.raw`(?<![A-Za-z0-9._%+-])(${EMAIL_ADDR})`);
 const BOUNCE_DIAG_RE = /Diagnostic-Code:[ \t]{0,16}([^\r\n]{1,512})/i;

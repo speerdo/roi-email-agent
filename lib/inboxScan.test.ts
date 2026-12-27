@@ -133,6 +133,23 @@ describe('masking', () => {
     );
   });
 
+  it('masks long addresses (long local parts and long domain labels)', () => {
+    const longLocal = `${'y'.repeat(70)}@example.com`;
+    expect(maskText(longLocal)).toBe('yy***@example.com');
+    expect(maskText(`${'y'.repeat(70)}%40example.com`)).toBe('yy***@example.com');
+    const longLabel = `jane@${'d'.repeat(70)}.example.com`;
+    expect(maskText(longLabel)).toBe(`ja***@${'d'.repeat(70)}.example.com`);
+    const encodedLongLabel = `jane%40${'d'.repeat(70)}.example.com`;
+    expect(maskText(encodedLongLabel)).toBe(`ja***@${'d'.repeat(70)}.example.com`);
+    expect(maskText(`https://x.example.com/u/${'y'.repeat(70)}%40example.com/reset`)).toBe(
+      'https://x.example.com/u/yy***@example.com/reset',
+    );
+    expect(extractFailedAddress(`Final-Recipient: rfc822; ${longLocal}`)).toBe(longLocal);
+    expect(extractFailedAddress(`X-Failed-Recipients: <${longLocal}>`)).toBe(longLocal);
+    expect(extractFailedAddress(longLocal)).toBe(longLocal);
+    expect(extractFailedAddress(`mailto:${longLabel}`)).toBe(longLabel);
+  });
+
   it('drops query strings from links but keeps the link itself', () => {
     expect(stripLinkQueries('See https://example.com/reset?token=abc123&email=x now.')).toBe(
       'See https://example.com/reset now.',
@@ -175,6 +192,20 @@ describe('masking', () => {
     // "is your ZIP code" is still a ZIP code, not a login code.
     expect(maskText('62704 is your ZIP code')).toBe('62704 is your ZIP code');
     expect(maskText('Reset code: 482913')).toBe('Reset code: <code>');
+  });
+
+  it('masks decorated code separators and punctuation around the code', () => {
+    const cases: Array<[string, string]> = [
+      ['Your code is: 482913', 'Your code is: <code>'],
+      ['Your verification code is : 482913', 'Your verification code is : <code>'],
+      ['Your code is - 482913', 'Your code is - <code>'],
+      ['code = 482913', 'code = <code>'],
+      ['code (482913)', 'code (<code>)'],
+      ['Your code is **482913**', 'Your code is **<code>**'],
+    ];
+    for (const [input, expected] of cases) {
+      expect(maskText(input)).toBe(expected);
+    }
   });
 
   it('masks codes up to 10 characters and does not split longer numbers', () => {
