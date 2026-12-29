@@ -171,6 +171,10 @@ pre-filter config, signature, per-brand env prefix). Per brand:
   by its poll (`200 {"reason":"not_configured"}`, not a 500).
 - **Sync cursor:** `email_sync_state` is keyed `<brandId>:INBOX`
   (`roi:INBOX`, `downtowndry:INBOX`, `ebikelocal:INBOX`) so mailboxes never share a lastUid.
+  The cursor stops below an email that failed to save; after 3 polls it gets a
+  bare `error` row and an alert. A card that failed to post is retried.
+- **Spam folder:** Web3Forms' own mail in Spam goes through the same filters,
+  under its own `<brandId>:Spam` cursor. Those rows have no `imap_uid`.
 - **DB rows:** `email_queue.brand` records the owning brand; approve /
   edit / reject load the row, resolve `getBrand(row.brand)` and send via
   that brand's SMTP mailbox, From name and signature. Cards are titled

@@ -40,7 +40,8 @@ export interface RunSummary {
   lastUidBefore: number | null;
   lastUidAfter: number | null;
   /**
-   * Highest UID actually persisted to email_queue so far this run, updated
+   * Highest UID persisted to email_queue so far this run with no unsaved UID
+   * below it: where the cursor may move to. Updated
    * incrementally as each message lands (not just at batch completion). A
    * mid-batch failure (e.g. the IMAP connection dying) throws out of
    * runBatch's loop before it can return — mutating this field as progress

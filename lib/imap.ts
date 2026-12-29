@@ -50,6 +50,8 @@ export interface FetchSinceOpts {
    *  messages are skipped entirely — used by the incremental poller to
    *  avoid re-walking months of ancient mail when last_uid starts at 0. */
   since?: Date;
+  /** Only messages whose From header contains this. */
+  from?: string;
 }
 
 export interface FetchByDateOpts {
@@ -372,9 +374,12 @@ export async function* fetchSinceUid(
     if (opts.since) {
       searchCriteria.since = opts.since;
     }
+    if (opts.from) {
+      searchCriteria.from = opts.from;
+    }
 
     let uids: number[] | undefined;
-    if (opts.limit || opts.since) {
+    if (opts.limit || opts.since || opts.from) {
       const found = await client.search(searchCriteria, { uid: true });
       uids = (Array.isArray(found) ? found : []).filter((u) => u > lastUid);
       if (uids.length === 0) return;
@@ -503,6 +508,44 @@ export async function markSeenBatch(
       const range = chunk.join(',');
       await client.messageFlagsAdd(range, ['\\Seen'], { uid: true });
     }
+  } finally {
+    lock.release();
+  }
+}
+
+// ---- Spam folder (REA-11) -------------------------------------------------
+
+/** Web3Forms' own sending domain: what the Spam folder is searched for. */
+export const FORM_RELAY_FROM = '@web3forms.com';
+
+/** True only for Web3Forms' own notification address, plus-addressed or not. */
+export function isFormRelaySender(address: string): boolean {
+  return /^notify(\+[^@\s]*)?@web3forms\.com$/i.test(address);
+}
+
+const SPAM_FOLDER_FALLBACKS = ['Spam', 'Junk', 'INBOX.Spam', 'INBOX.Junk'] as const;
+
+/** The `\\Junk` special-use mailbox, else a common name, else null. */
+export async function findSpamFolder(client: ImapFlow): Promise<string | null> {
+  const boxes = await client.list();
+  const special = boxes.find((b) => b.specialUse === '\\Junk');
+  if (special) return special.path;
+  for (const name of SPAM_FOLDER_FALLBACKS) {
+    const hit = boxes.find((b) => b.path.toLowerCase() === name.toLowerCase());
+    if (hit) return hit.path;
+  }
+  return null;
+}
+
+/** True when the Spam folder holds form-relay mail above `afterUid`. */
+export async function hasSpamFormMail(client: ImapFlow, afterUid: number, since: Date): Promise<boolean> {
+  const folder = await findSpamFolder(client);
+  if (!folder) return false;
+  const lock = await client.getMailboxLock(folder, { readOnly: true, acquireTimeout: 15_000 });
+  try {
+    const found = await client.search({ uid: `${afterUid + 1}:*`, since, from: FORM_RELAY_FROM }, { uid: true });
+    // `n:*` can return the highest UID even when it is below n.
+    return Array.isArray(found) && found.some((u) => u > afterUid);
   } finally {
     lock.release();
   }

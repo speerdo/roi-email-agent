@@ -15,6 +15,8 @@ const h = vi.hoisted(() => ({
 }));
 
 vi.mock('../lib/recycling/cards.js', () => ({ runRecyclingCards: h.runRecyclingCards }));
+vi.mock('../lib/poll/spam.js', () => ({ pollSpamFolder: vi.fn(async () => 0) }));
+vi.mock('../lib/poll/cardRetry.js', () => ({ retryCards: vi.fn(async () => ({ waiting: 0 })), saveCardId: vi.fn() }));
 vi.mock('../lib/discord/rest.js', () => ({ postCard: vi.fn(), postPlainMessage: vi.fn() }));
 
 vi.mock('../lib/env.js', () => ({ getEnv: () => ({ CRON_SECRET: 's3cret' }) }));
