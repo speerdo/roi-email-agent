@@ -423,6 +423,22 @@ async function doRejectWork(queueId: string, i: AnyInteraction): Promise<void> {
   const channelId = i.message?.channel_id ?? brandEnv?.discordChannelId ?? getDiscordEnv().DISCORD_CHANNEL_ID;
   const cardRow = rowToCardRow(row);
 
+  // Same conditional write as Approve: only an unsent row can be rejected, so
+  // a late tap cannot relabel a sent email.
+  const claimed = await db
+    .update(emailQueue)
+    .set({
+      status: 'rejected',
+      discordMessageId: i.message?.id ?? row.discordMessageId,
+      updatedAt: new Date(),
+    })
+    .where(and(eq(emailQueue.id, queueId), inArray(emailQueue.status, ['pending', 'error'])))
+    .returning({ id: emailQueue.id });
+  if (claimed.length === 0) {
+    console.log(`[discord] reject: row ${queueId} already handled (status no longer pending/error), skipping`);
+    return;
+  }
+
   // No SMTP. Mark inbound read (Adam has seen it via the card), in the
   // OWNING brand's mailbox.
   if (row.imapUid !== null) {
@@ -435,15 +451,6 @@ async function doRejectWork(queueId: string, i: AnyInteraction): Promise<void> {
       console.error('[discord] reject markSeen failed:', (err as Error).message);
     }
   }
-
-  await db
-    .update(emailQueue)
-    .set({
-      status: 'rejected',
-      discordMessageId: i.message?.id ?? row.discordMessageId,
-      updatedAt: new Date(),
-    })
-    .where(eq(emailQueue.id, queueId));
 
   await editCard(channelId, i.message?.id ?? '', buildResolvedCardPayload(cardRow, 'rejected', brand.cardPrefix));
   console.log(`[discord] rejected ${queueId} (msg ${i.message?.id})`);

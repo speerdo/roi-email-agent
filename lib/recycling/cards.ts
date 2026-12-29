@@ -23,7 +23,7 @@ import type { RecyclingStore } from './store.js';
 export const CARD_DEADLINE_MS = 30 * 60_000;
 /** A pending row still without a card after this was abandoned mid-post. Must
  *  exceed the function's maxDuration (120s). */
-const ABANDONED_AFTER_MS = 10 * 60_000;
+export const ABANDONED_AFTER_MS = 10 * 60_000;
 /** Requests before this were handled by hand; earlier rows are left alone. */
 export const LEGACY_CUTOFF = new Date('2026-12-27T17:21:00Z');
 

@@ -31,6 +31,7 @@ import { resolveCityPage } from '../site/resolveCityPage.js';
 import { renderRecyclingHelp, greetingName } from '../mail/templates/recyclingHelp.js';
 import { stripDraftSignoff } from '../mail/signature.js';
 import { formatRequest, parseRecyclingForm, spamReason } from '../recycling/form.js';
+import { countSaveFailure, MAX_SAVE_ATTEMPTS } from './saveFailures.js';
 import {
   type RunSummary,
   newRunSummary,
@@ -136,6 +137,8 @@ export interface ProcessMessageResult {
   status: 'inserted' | 'duplicate' | 'error';
   uid: number;
   rowId?: string;
+  /** An 'error' result whose row landed anyway: the cursor may move past it. */
+  saved?: boolean;
   category?: string;
   shouldReply?: boolean;
   /** True when the routing decision / pre-filter said to mark this
@@ -155,8 +158,10 @@ export interface ProcessMessageResult {
  *      routing policy, update row status, optionally markSeen.
  *
  * Errors are caught and recorded in the summary; the cursor is NOT advanced
- * past a message whose row insert failed (the caller handles that by only
- * updating last_uid on `status: 'inserted' | 'duplicate'`).
+ * past a message whose row insert failed (see runBatch).
+ *
+ * `mailbox` is 'INBOX' or the Spam folder's path. imap_uid is stored for INBOX
+ * only: Approve, Reject and the repair scripts all read it as an INBOX UID.
  *
  * Note on `client`: an open ImapFlow connection. We DO NOT acquire any
  * mailbox lock in this module — the caller (api/poll.ts) owns the fetch
@@ -184,7 +189,8 @@ export async function processMessage(
 ): Promise<ProcessMessageResult> {
   summary.processed += 1;
 
-  const messageId = msg.messageId?.trim() || fallbackMessageId(brand, msg.uid);
+  const messageId = messageIdFor(msg, brand, mailbox);
+  const imapUid = mailbox === 'INBOX' ? msg.uid : null;
   const snippet = cleanBody(msg.textSnippet);
 
   // 1. Dedupe by message_id.
@@ -221,7 +227,7 @@ export async function processMessage(
   if (msg.parseError) {
     const rowId = await insertRow({
       messageId,
-      imapUid: msg.uid,
+      imapUid,
       fromAddr: msg.fromAddr || '(unparseable)',
       fromName: msg.fromName,
       replyTo: msg.replyTo,
@@ -262,7 +268,7 @@ export async function processMessage(
   // card step (lib/recycling/cards.ts) wait for Make's draft; only spam is
   // skipped. No Gemini call either way.
   if (pre.matched && pre.category === 'recycling_request') {
-    return recordRecyclingRequest(msg, messageId, snippet, pre.markRead, summary, brand);
+    return recordRecyclingRequest(msg, messageId, imapUid, snippet, pre.markRead, summary, brand);
   }
 
   if (pre.matched) {
@@ -276,7 +282,7 @@ export async function processMessage(
 
     const rowId = await insertRow({
       messageId,
-      imapUid: msg.uid,
+      imapUid,
       fromAddr: msg.fromAddr,
       fromName: msg.fromName,
       replyTo: msg.replyTo,
@@ -351,11 +357,10 @@ export async function processMessage(
       stage: 'classify',
       message: e.message,
     });
-    // Insert an error row so it's visible in Neon and retried on next run
-    // (the cursor does NOT advance past this UID when status='error').
-    await insertRow({
+    // Insert an error row so it's visible in Neon for retry:errors.
+    const errorRowId = await insertRow({
       messageId,
-      imapUid: msg.uid,
+      imapUid,
       fromAddr: msg.fromAddr,
       fromName: msg.fromName,
       replyTo: msg.replyTo,
@@ -373,7 +378,7 @@ export async function processMessage(
       brand,
     });
     bumpStatus(summary, 'error');
-    return { status: 'error', uid: msg.uid };
+    return { status: 'error', uid: msg.uid, saved: errorRowId !== null };
   }
 
   summary.classifiedByGemini += 1;
@@ -421,7 +426,7 @@ export async function processMessage(
 
   const rowId = await insertRow({
     messageId,
-    imapUid: msg.uid,
+    imapUid,
     fromAddr: msg.fromAddr,
     fromName: msg.fromName,
     replyTo: msg.replyTo,
@@ -547,6 +552,7 @@ export async function processMessage(
 async function recordRecyclingRequest(
   msg: FetchedMessage,
   messageId: string,
+  imapUid: number | null,
   snippet: string,
   markSpamRead: boolean,
   summary: RunSummary,
@@ -559,7 +565,7 @@ async function recordRecyclingRequest(
 
   const rowId = await insertRow({
     messageId,
-    imapUid: msg.uid,
+    imapUid,
     fromAddr: msg.fromAddr,
     fromName: msg.fromName,
     replyTo: msg.replyTo,
@@ -682,7 +688,7 @@ async function captureNewsletterSubscriber(
 
 interface InsertRowInput {
   messageId: string;
-  imapUid: number;
+  imapUid: number | null;
   fromAddr: string;
   fromName?: string;
   replyTo?: string;
@@ -755,20 +761,121 @@ async function insertRow(input: InsertRowInput): Promise<string | null> {
  * Synthetic message_id for mail with no Message-ID header. message_id is
  * UNIQUE across all brands, and IMAP UIDs are per-mailbox, so the same UID
  * in two brands' mailboxes must not collide. ROI keeps the original
- * `no-message-id:<uid>` form so dedupe still matches its existing rows.
+ * `no-message-id:<uid>` form so dedupe still matches its existing rows. The
+ * Spam folder numbers its mail separately, so its ids say so.
  */
-export function fallbackMessageId(brand: BrandProfile, uid: number): string {
-  return brand.id === DEFAULT_BRAND.id ? `no-message-id:${uid}` : `no-message-id:${brand.id}:${uid}`;
+export function fallbackMessageId(brand: BrandProfile, uid: number, mailbox = 'INBOX'): string {
+  const owner = brand.id === DEFAULT_BRAND.id ? '' : `${brand.id}:`;
+  const folder = mailbox === 'INBOX' ? '' : 'spam:';
+  return `no-message-id:${owner}${folder}${uid}`;
+}
+
+function messageIdFor(msg: FetchedMessage, brand: BrandProfile, mailbox: string): string {
+  return msg.messageId?.trim() || fallbackMessageId(brand, msg.uid, mailbox);
+}
+
+// ---- Emails that would not save (REA-11) ----------------------------------
+
+async function rowExists(messageId: string): Promise<boolean> {
+  try {
+    const rows = await db()
+      .select({ id: emailQueue.id })
+      .from(emailQueue)
+      .where(eq(emailQueue.messageId, messageId))
+      .limit(1);
+    return rows.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/** Text Postgres will take: no NUL bytes, and short. */
+const storable = (value: string | undefined): string => (value ?? '').replaceAll('\u0000', '').slice(0, 500);
+
+/** The message_id of the minimal row, as Postgres will store it. */
+const minimalRowId = (msg: FetchedMessage, brand: BrandProfile, mailbox: string): string =>
+  storable(messageIdFor(msg, brand, mailbox)) || fallbackMessageId(brand, msg.uid, mailbox);
+
+/**
+ * The least we can keep about an email that will not save: first with what
+ * identifies it, then with nothing taken from the email at all. insertRow
+ * returns null for "already there" too, so each miss is checked: an
+ * overlapping poll must not leave a second row.
+ */
+async function insertMinimalRow(msg: FetchedMessage, brand: BrandProfile, mailbox: string): Promise<boolean> {
+  const messageId = minimalRowId(msg, brand, mailbox);
+  const base = {
+    imapUid: mailbox === 'INBOX' ? msg.uid : null,
+    bodySnippet: '(could not save this email: read it in webmail)',
+    category: null,
+    shouldReply: false,
+    draftReply: null,
+    status: 'error' as const,
+    skipReason: null,
+    errorDetail: `save failed ${MAX_SAVE_ATTEMPTS} polls in a row (${mailbox} uid ${msg.uid})`,
+    brand,
+  };
+  const identified = await insertRow({
+    ...base,
+    messageId,
+    fromAddr: storable(msg.fromAddr) || '(unknown)',
+    subject: storable(msg.subject),
+    receivedAt: msg.receivedAt,
+  });
+  if (identified !== null || (await rowExists(messageId))) return true;
+  const bareId = fallbackMessageId(brand, msg.uid, mailbox);
+  const bare = await insertRow({
+    ...base,
+    messageId: bareId,
+    fromAddr: '(unknown)',
+    receivedAt: new Date(),
+  });
+  return bare !== null || (await rowExists(bareId));
+}
+
+/**
+ * A message ended its turn with no row. Hold the cursor below it so the next
+ * poll retries; after MAX_SAVE_ATTEMPTS, keep a minimal row and move on so it
+ * cannot block the mail behind it. True when the message now has a row.
+ */
+async function handleUnsaved(
+  msg: FetchedMessage,
+  brand: BrandProfile,
+  mailbox: string,
+  summary: RunSummary,
+): Promise<boolean> {
+  const messageId = messageIdFor(msg, brand, mailbox);
+  // An insert also fails when the row is already there: an overlapping poll
+  // saved it, or an earlier one wrote its minimal or bare row.
+  if (await rowExists(messageId)) return true;
+  if (await rowExists(minimalRowId(msg, brand, mailbox))) return true;
+  if (await rowExists(fallbackMessageId(brand, msg.uid, mailbox))) return true;
+
+  const attempts = await countSaveFailure(summary.mailbox, msg.uid, messageId);
+  if (attempts >= MAX_SAVE_ATTEMPTS && (await insertMinimalRow(msg, brand, mailbox))) {
+    recordError(summary, {
+      uid: msg.uid,
+      messageId,
+      stage: 'save-gave-up',
+      message: `not saved after ${MAX_SAVE_ATTEMPTS} polls; kept a bare error row, read it in webmail (${mailbox})`,
+    });
+    bumpStatus(summary, 'error');
+    return true;
+  }
+  recordError(summary, { uid: msg.uid, messageId, stage: 'save', message: 'email not saved; the next poll retries it' });
+  return false;
 }
 
 // ---- Batch runner ---------------------------------------------------------
 
 /**
  * Drives a batch of fetched messages through processMessage, returns the
- * highest UID successfully persisted (inserted OR duplicate — both mean
- * the row is in DB, so the cursor can advance) plus the UIDs that should
- * be flagged \\Seen. A UID whose row insert failed is NOT in the returned
- * max, so the caller leaves last_uid alone and the next run retries it.
+ * highest UID the cursor may move to plus the UIDs that should be flagged
+ * \\Seen. The cursor stops below the lowest UID that has no row, so the next
+ * run retries it (see handleUnsaved). Newer mail is still processed.
+ *
+ * `accept` rejects messages this caller does not want at all; they get no row
+ * and the cursor passes them.
  *
  * `summary.highestPersistedUid` is updated on every iteration (not just at
  * the end) so a caller can still read out partial progress even if this
@@ -790,9 +897,22 @@ export async function runBatch(
   summary: RunSummary,
   cardPoster?: CardPoster,
   brand: BrandProfile = DEFAULT_BRAND,
+  accept?: (msg: FetchedMessage) => boolean,
 ): Promise<{ highestPersistedUid: number | null; seenUids: number[] }> {
   const seenUids: number[] = [];
+  const savedUids: number[] = [];
+  let firstUnsaved = Infinity;
+  const settle = (uid: number, saved: boolean): void => {
+    if (saved) savedUids.push(uid);
+    else firstUnsaved = Math.min(firstUnsaved, uid);
+    const safe = savedUids.filter((u) => u < firstUnsaved);
+    summary.highestPersistedUid = safe.length > 0 ? Math.max(...safe) : null;
+  };
   for await (const msg of messages) {
+    if (accept && !accept(msg)) {
+      settle(msg.uid, true);
+      continue;
+    }
     let result: ProcessMessageResult;
     try {
       result = await processMessage(msg, client, mailbox, policy, summary, cardPoster, brand);
@@ -813,57 +933,42 @@ export async function runBatch(
         stage: 'processMessage',
         message: `unhandled throw: ${e.message}`,
       });
-      try {
-        await insertRow({
-          messageId: fallbackMessageId(brand, msg.uid),
-          imapUid: msg.uid,
-          fromAddr: msg.fromAddr ?? '(unknown)',
-          fromName: msg.fromName,
-          replyTo: msg.replyTo,
-          subject: msg.subject,
-          bodySnippet: '(unparseable message)',
-          category: null,
-          shouldReply: false,
-          draftReply: null,
-          status: 'error',
-          skipReason: null,
-          errorDetail: `unhandled throw in processMessage: ${e.message}`,
-          inReplyTo: msg.inReplyTo,
-          emailReferences: msg.references,
-          receivedAt: msg.receivedAt,
-          brand,
-        });
+      const guardRowId = await insertRow({
+        messageId: fallbackMessageId(brand, msg.uid, mailbox),
+        imapUid: mailbox === 'INBOX' ? msg.uid : null,
+        fromAddr: msg.fromAddr ?? '(unknown)',
+        fromName: msg.fromName,
+        replyTo: msg.replyTo,
+        subject: msg.subject,
+        bodySnippet: '(unparseable message)',
+        category: null,
+        shouldReply: false,
+        draftReply: null,
+        status: 'error',
+        skipReason: null,
+        errorDetail: `unhandled throw in processMessage: ${e.message}`,
+        inReplyTo: msg.inReplyTo,
+        emailReferences: msg.references,
+        receivedAt: msg.receivedAt,
+        brand,
+      });
+      if (guardRowId !== null) {
         bumpStatus(summary, 'error');
         // 'inserted', not 'error': the row landed, so the cursor may move
         // past this UID. Reporting 'error' here would hold the cursor and
         // recreate the exact head-of-line block this guard exists to
         // prevent.
         result = { status: 'inserted', uid: msg.uid, markRead: false };
-      } catch (insertErr) {
-        // Last-resort: if even the error-row insert fails, record and
-        // treat as 'error' so we DO NOT advance the cursor (the message
-        // is genuinely unhandleable and re-fetching it is the only
-        // chance someone notices). This is the one case where a poison
-        // message can still block; the Phase 9 error alert surfaces it.
-        const ie = insertErr as Error;
-        recordError(summary, {
-          uid: msg.uid,
-          stage: 'processMessage-error-insert',
-          message: ie.message,
-        });
+      } else {
         result = { status: 'error', uid: msg.uid };
       }
     }
 
-    if (result.status === 'inserted' || result.status === 'duplicate') {
-      // Both mean "the row is in DB"; advance the cursor past them. An
-      // error row written by the poison guards above also reports
-      // 'inserted' for exactly this reason (see §3.5).
-      if (summary.highestPersistedUid === null || msg.uid > summary.highestPersistedUid) {
-        summary.highestPersistedUid = msg.uid;
-      }
-    }
-    // 'error' without a row -> do not advance; next run retries this UID.
+    const saved =
+      result.status !== 'error' ||
+      result.saved === true ||
+      (await handleUnsaved(msg, brand, mailbox, summary));
+    settle(msg.uid, saved);
 
     if (result.markRead === true && result.status !== 'error') {
       seenUids.push(msg.uid);
