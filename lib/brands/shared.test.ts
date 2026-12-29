@@ -3,10 +3,14 @@ import { listBrands } from './index.js';
 import { HUMAN_WORK_RULE, COLD_PITCH_SPAM_RULE } from './shared.js';
 
 describe('shared prompt rules (REA-1)', () => {
-  it('every brand prompt carries the human-work and cold-pitch rules', () => {
-    for (const brand of listBrands()) {
+  it('every brand prompt carries the cold-pitch rule', () => {
+    for (const brand of listBrands()) expect(brand.systemPrompt, brand.id).toContain(COLD_PITCH_SPAM_RULE);
+  });
+  it('every directory brand carries the listing human-work rule', () => {
+    // Yield to Freedom has no listings; its own, stricter rules are tested in
+    // yieldtofreedom.test.ts.
+    for (const brand of listBrands().filter((b) => b.id !== 'yieldtofreedom')) {
       expect(brand.systemPrompt, brand.id).toContain(HUMAN_WORK_RULE);
-      expect(brand.systemPrompt, brand.id).toContain(COLD_PITCH_SPAM_RULE);
     }
   });
   it('the rules name the phrases seen in prod', () => {

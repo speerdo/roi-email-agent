@@ -51,6 +51,21 @@ export interface BrandSignatureConfig {
   logoFilename: string;
 }
 
+/** Mail a person must see, whatever the model decides (lib/brands/mustReply.ts). */
+export interface BrandMustReply {
+  category: string;
+  /** Wording that forces this category, anywhere in the subject or body, when
+   *  the model would not have posted a card. */
+  patterns: readonly RegExp[];
+  /** Bare words that also count in the subject line. */
+  subjectPatterns: readonly RegExp[];
+  /** Looser wording for a short message (and its subject), which can't be a
+   *  marketing footer. */
+  briefPatterns: readonly RegExp[];
+  /** Used when the model wrote no draft. */
+  fallbackDraft: string;
+}
+
 export interface BrandProfile {
   /** Registry key (e.g. "roi"). Also the `brand` column value from
    *  Task 3 onward. */
@@ -68,6 +83,8 @@ export interface BrandProfile {
   /** Every classify category this brand's prompt may emit. */
   categories: readonly string[];
   prefilter: BrandPrefilterConfig;
+  /** Requests that always get a card. Most brands have none. */
+  mustReply?: readonly BrandMustReply[];
   /** Prefix shown at the start of this brand's Discord card titles
    *  ("[ROI] Subject") so approval channels with several brands stay
    *  readable at a glance. */
@@ -79,6 +96,9 @@ export interface BrandProfile {
    *  Advantage noise that just gets marked read. */
   newsletterSubscribers: boolean;
   signature: BrandSignatureConfig;
+  /** The site's own Web3Forms contact form. For a `mustReply` brand, mail from
+   *  it gets a card at any length unless it links elsewhere. */
+  contactFormSubject?: string;
   /** Draft sign-off patterns the stripper drops from the END of a
    *  draft before the branded signature is appended (see
    *  lib/mail/signature.ts stripDraftSignoff). */

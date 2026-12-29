@@ -19,8 +19,20 @@ const SIGNATURE_MARKERS = [
 // everything after it is history. The block may span multiple lines when
 // the email address wraps, so we allow up to ~10 lines before "wrote:".
 const QUOTE_LINE = /^>.*$\n?/gm;
+// Only spaces may lead: `\s*` here rescans every run of blank lines from each
+// line in it, which takes seconds on a padded mail.
 const QUOTE_BLOCK_OPEN =
-  /^\s*On\s+[\s\S]{0,400}?wrote:\s*$/m;
+  /^[^\S\n]*On\s+[\s\S]{0,400}?wrote:\s*$/m;
+
+/** The body without quoted reply history, keeping signatures and footers. */
+export function stripQuoted(raw: string): string {
+  // Everything from the first "On <date> ... wrote:" block onward is history.
+  // This is the strongest signal we have for "the rest is quoted".
+  const wroteMatch = raw.match(QUOTE_BLOCK_OPEN);
+  const body = wroteMatch?.index !== undefined ? raw.slice(0, wroteMatch.index) : raw;
+  // Some clients inline-quote with `> `.
+  return body.replace(QUOTE_LINE, '');
+}
 
 /**
  * Strip signature blocks, quoted reply history, and excess whitespace
@@ -28,17 +40,7 @@ const QUOTE_BLOCK_OPEN =
  * word boundary so the LLM gets a compact, content-only snippet.
  */
 export function cleanBody(raw: string, maxChars = 2000): string {
-  let body = raw;
-
-  // Strip everything from the first "On <date> ... wrote:" block onward.
-  // This is the strongest signal we have for "the rest is quoted history".
-  const wroteMatch = body.match(QUOTE_BLOCK_OPEN);
-  if (wroteMatch && wroteMatch.index !== undefined) {
-    body = body.slice(0, wroteMatch.index);
-  }
-
-  // Drop individual `> `-prefixed lines (some clients inline-quote).
-  body = body.replace(QUOTE_LINE, '');
+  let body = stripQuoted(raw);
 
   // Strip signature blocks. We look for the first occurrence of any marker
   // and cut everything from that line onward.

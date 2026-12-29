@@ -35,6 +35,8 @@ import {
   stripLinkQueries,
   toDate,
   writeStateAtomic,
+  mailboxCredentials,
+  scanSecrets,
   type BuildReportInput,
   type InboxScanState,
   type MailboxHeader,
@@ -1469,5 +1471,119 @@ describe('keys and since', () => {
     expect(resolveSince(undefined, state, NOW).toISOString()).toBe('2026-12-26T09:30:00.000Z');
     expect(resolveSince(undefined, emptyState(), NOW).toISOString()).toBe('2026-12-20T12:00:00.000Z');
     expect(toDate('not a date')).toBeNull();
+  });
+});
+
+// ---- REA-5 rows and REA-8 setup -------------------------------------------
+
+describe('requests with no Discord card yet', () => {
+  const stuck = (id: string, receivedAt: string, extra: Partial<QueueRow> = {}) =>
+    row({
+      id,
+      status: 'awaiting_draft',
+      category: 'recycling_request',
+      receivedAt,
+      createdAt: receivedAt,
+      updatedAt: NOW.toISOString(), // a failing post keeps touching the row
+      ...extra,
+    });
+
+  it('go under Failed 2 hours after they arrived, however old, with no --since cutoff', () => {
+    const report = reportWith({
+      queueRows: [
+        stuck('a0000001-0000-4000-8000-000000000001', '2026-12-27T09:00:00.000Z'), // 3h
+        stuck('a0000002-0000-4000-8000-000000000002', '2026-11-01T09:00:00.000Z'), // before --since
+        stuck('a0000003-0000-4000-8000-000000000003', '2026-12-27T10:30:00.000Z'), // 90 min
+      ],
+    });
+    expect(report.sections.failed.items.map((i) => i.key)).toEqual(['a0000001', 'a0000002']);
+    expect(report.sections.failed.items[0]?.reason).toBe('no Discord card yet, 3h after it arrived');
+    expect(report.sections.failed.items[0]?.status).toBe('awaiting_draft');
+    expect(report.sections.skipped.items).toEqual([]);
+    expect(report.sections.waiting.items).toEqual([]);
+  });
+});
+
+describe('recycling form spam', () => {
+  const skippedRow = (id: string, skipReason: string) =>
+    row({ id, status: 'skipped', category: 'recycling_request', skipReason });
+
+  it('shows under Skipped, while other recycling skips stay hidden', () => {
+    const report = reportWith({
+      queueRows: [
+        skippedRow('b0000001-0000-4000-8000-000000000001', 'recycling_form_spam'),
+        skippedRow('b0000002-0000-4000-8000-000000000002', 'recycling_form_answered'),
+        skippedRow('b0000003-0000-4000-8000-000000000003', 'recycling_form_make_handled'),
+      ],
+    });
+    expect(report.sections.skipped.items.map((i) => i.key)).toEqual(['b0000001']);
+    expect(formatReportText(report)).toContain('skipped (recycling_form_spam)');
+  });
+});
+
+describe('a brand that is not set up yet', () => {
+  const state: InboxScanState = { version: 1, lastScan: '2026-12-26T09:00:00.000Z', handled: {} };
+  /** The mailboxes read through the real credential check, with these logins. */
+  const scan = (env: Record<string, string>, queueRows: QueueRow[] = []) =>
+    collectInboxScan({
+      now: NOW,
+      since: SINCE,
+      state,
+      readers: {
+        brands: listBrands(),
+        readQueue: async () => queueRows,
+        readMailbox: async (brand) => {
+          mailboxCredentials(brand, env);
+          return [header({ uid: 7, brand: brand.id, messageId: `<${brand.id}@example.com>` })];
+        },
+        readClaims: null,
+      },
+    });
+  const others = {
+    EMAIL_USER: 'a', EMAIL_PASS: 'b',
+    DD_EMAIL_USER: 'c', DD_EMAIL_PASS: 'd',
+    EBL_EMAIL_USER: 'e', EBL_EMAIL_PASS: 'f',
+  };
+
+  it('is named as not configured, never as an all clear, and the other three are scanned', async () => {
+    const report = await scan(others);
+    const text = formatReportText(report);
+    expect(report.notConfigured).toEqual(['yieldtofreedom']);
+    expect(text).toContain('NOT CONFIGURED yieldtofreedom mailbox: not checked.');
+    expect(text.match(/not checked: yieldtofreedom mailbox \(not configured\)/g)).toHaveLength(3);
+    expect(text).not.toContain('All sources checked.');
+    expect(text).not.toContain('COULD NOT CHECK');
+    expect(report.sections.mailbox.inboxNotQueued.map((i) => i.brand).sort()).toEqual(
+      ['downtowndry', 'ebikelocal', 'roi'],
+    );
+    expect(exitCodeForReport(report)).toBe(0);
+    expect(nextStateAfterScan(state, report, NOW).lastScan).toBe(NOW.toISOString());
+  });
+
+  it('is a failure once the brand has queue rows: the login was lost', async () => {
+    const report = await scan(others, [
+      row({ id: 'c0000001-0000-4000-8000-000000000001', brand: 'yieldtofreedom' }),
+    ]);
+    expect(report.failures.map((f) => f.source)).toEqual(['yieldtofreedom mailbox']);
+    expect(report.notConfigured).toEqual([]);
+    expect(exitCodeForReport(report)).toBe(2);
+  });
+
+  it('is a failure when only half the login is set', async () => {
+    const report = await scan({ ...others, YTF_EMAIL_USER: 'g' });
+    expect(report.failures[0]?.error).toContain('set both YTF_EMAIL_USER and YTF_EMAIL_PASS');
+    expect(exitCodeForReport(report)).toBe(2);
+  });
+
+  it('reads every brand login, so each password is scrubbed', () => {
+    expect(mailboxCredentials(listBrands().find((b) => b.id === 'yieldtofreedom')!, {
+      YTF_EMAIL_USER: 'hello@example.com',
+      YTF_EMAIL_PASS: 'ytf-pass',
+    })).toEqual({ user: 'hello@example.com', pass: 'ytf-pass' });
+    const secrets = scanSecrets(
+      { EMAIL_PASS: 'roi-pass', YTF_EMAIL_PASS: 'ytf-pass', DATABASE_URL: 'postgres://u:url-pass@db.example.com/x' },
+      listBrands(),
+    );
+    expect(secrets).toEqual(expect.arrayContaining(['roi-pass', 'ytf-pass', 'url-pass']));
   });
 });

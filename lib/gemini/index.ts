@@ -54,6 +54,12 @@ export interface ClassifyResult {
   sender_name?: string | null;
   /** Raw model output, kept for diagnostics on parse failure. */
   raw?: string;
+  /** Set when the model's answer was empty or could not be read, so the other
+   *  fields are defaults and not a judgement about the email. */
+  unreadable?: boolean;
+  /** Set by applyMustReply (lib/brands/mustReply.ts): the words that forced a
+   *  card, when the cleaned body does not show them. */
+  mustReplyExcerpt?: string;
 }
 
 export interface ClassifyInput {
@@ -136,6 +142,7 @@ export function parseClassifyResult(
       help_type: null,
       sender_name: null,
       raw,
+      unreadable: true,
     };
   }
   const jsonSlice = withoutFences.slice(first, last + 1);
@@ -155,6 +162,7 @@ export function parseClassifyResult(
       help_type: null,
       sender_name: null,
       raw,
+      unreadable: true,
     };
   }
 
@@ -169,6 +177,7 @@ export function parseClassifyResult(
       help_type: null,
       sender_name: null,
       raw,
+      unreadable: true,
     };
   }
 
@@ -191,7 +200,13 @@ export function parseClassifyResult(
       ? obj.sender_name.trim()
       : null;
 
-  return { category, should_reply, draft_reply, reason, location, items, help_type, sender_name };
+  // JSON that answers neither question is no answer either.
+  const unreadable = typeof obj.category !== 'string' && typeof obj.should_reply !== 'boolean';
+
+  return {
+    category, should_reply, draft_reply, reason, location, items, help_type, sender_name,
+    ...(unreadable ? { unreadable } : {}),
+  };
 }
 
 /** Parse the optional `location` block into a ClassifyLocation, tolerating
@@ -311,6 +326,7 @@ export async function classifyAndDraft(
       help_type: null,
       sender_name: null,
       raw: '',
+      unreadable: true,
     };
   }
   return parseClassifyResult(text, validCategories);

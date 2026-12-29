@@ -1,6 +1,6 @@
 # Inbox scan (REA-7)
 
-A read-only morning check for the three brand inboxes. It lists the things the
+A read-only morning check for the four brand inboxes. It lists the things the
 Discord approval cards do not track: directory updates we asked for or
 promised (until someone marks them handled), stuck/failed rows, skipped mail
 worth a second look, bounced replies, mail in the mailbox that never reached
@@ -35,7 +35,10 @@ Environment (loaded from `.env` when present):
 - `EMAIL_IMAP_HOST` / `EMAIL_IMAP_PORT` — shared IMAP host/port (default 993).
 - `EMAIL_USER` / `EMAIL_PASS` (RecycleOldTech), `DD_EMAIL_USER` /
   `DD_EMAIL_PASS` (DowntownDry), `EBL_EMAIL_USER` / `EBL_EMAIL_PASS`
-  (eBikeLocal) — one mailbox per brand.
+  (eBikeLocal), `YTF_EMAIL_USER` / `YTF_EMAIL_PASS` (Yield to Freedom) — one
+  mailbox per brand. A brand with neither variable set and no queue rows yet is
+  printed as `NOT CONFIGURED`: its mailbox is not checked, and the run is not
+  marked incomplete. Once a brand has rows, a missing login is a failure.
 - `EBL_DATABASE_URL` — optional eBikeLocal database for section 7. When unset,
   section 7 prints "not checked".
 
@@ -49,10 +52,13 @@ No Gemini, SMTP, Discord or other credentials are used.
    too. An item stays here, however old, until marked handled — this is the
    main point of the tool.
 2. **Waiting for a button** — `pending` rows older than 48 hours.
-3. **Failed** — `error` rows, and `sending` rows stuck for over 30 minutes,
+3. **Failed** — `error` rows, `sending` rows stuck for over 30 minutes, and
+   `awaiting_draft` rows with no Discord card 2 hours after the request arrived,
    with a shortened reason.
 4. **Skipped, worth a look** — `spam` and other `skipped` rows, excluding
-   newsletter, DMARC, bounce and `recycling_request` noise. The `--since`
+   newsletter, DMARC, bounce and `recycling_request` noise. Rows skipped as
+   `recycling_form_spam` are shown anyway, in case a real visitor mistyped their
+   ZIP. The `--since`
    cutoff compares the later of `received_at` and `created_at`. For no-reply
    and social senders only sender and subject are shown, never the body.
 5. **Bounced replies** — `bounce` rows, matched to the reply we sent when the
