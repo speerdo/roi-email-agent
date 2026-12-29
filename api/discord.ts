@@ -36,6 +36,7 @@ import { getBrandEnv } from '../lib/brands/env.js';
 import { needsListingFollowup, buildFollowupMessage } from '../lib/followup.js';
 import { extractListingRequest } from '../lib/gemini/index.js';
 import { runSendFlow } from '../lib/discord/sendFlow.js';
+import { isRecyclingInfo } from '../lib/recycling/form.js';
 import { getDiscordEnv } from '../types/env.js';
 
 // Disable body parsing — we need the raw body for Ed25519 verification.
@@ -222,6 +223,7 @@ function rowToCardRow(row: typeof emailQueue.$inferSelect): CardRow {
     bodySnippet: row.bodySnippet,
     receivedAt: row.receivedAt,
     routing: row.routingLabel,
+    recycling: isRecyclingInfo(row.locationHint) ? row.locationHint : null,
   };
 }
 
@@ -421,6 +423,22 @@ async function doRejectWork(queueId: string, i: AnyInteraction): Promise<void> {
   const channelId = i.message?.channel_id ?? brandEnv?.discordChannelId ?? getDiscordEnv().DISCORD_CHANNEL_ID;
   const cardRow = rowToCardRow(row);
 
+  // Same conditional write as Approve: only an unsent row can be rejected, so
+  // a late tap cannot relabel a sent email.
+  const claimed = await db
+    .update(emailQueue)
+    .set({
+      status: 'rejected',
+      discordMessageId: i.message?.id ?? row.discordMessageId,
+      updatedAt: new Date(),
+    })
+    .where(and(eq(emailQueue.id, queueId), inArray(emailQueue.status, ['pending', 'error'])))
+    .returning({ id: emailQueue.id });
+  if (claimed.length === 0) {
+    console.log(`[discord] reject: row ${queueId} already handled (status no longer pending/error), skipping`);
+    return;
+  }
+
   // No SMTP. Mark inbound read (Adam has seen it via the card), in the
   // OWNING brand's mailbox.
   if (row.imapUid !== null) {
@@ -433,15 +451,6 @@ async function doRejectWork(queueId: string, i: AnyInteraction): Promise<void> {
       console.error('[discord] reject markSeen failed:', (err as Error).message);
     }
   }
-
-  await db
-    .update(emailQueue)
-    .set({
-      status: 'rejected',
-      discordMessageId: i.message?.id ?? row.discordMessageId,
-      updatedAt: new Date(),
-    })
-    .where(eq(emailQueue.id, queueId));
 
   await editCard(channelId, i.message?.id ?? '', buildResolvedCardPayload(cardRow, 'rejected', brand.cardPrefix));
   console.log(`[discord] rejected ${queueId} (msg ${i.message?.id})`);
@@ -493,7 +502,8 @@ async function handleEdit(i: AnyInteraction, queueId: string, res: VercelRespons
               style: 2, // PARAGRAPH
               label: 'Draft reply (will be sent verbatim)',
               custom_id: 'draft_text',
-              value: truncated,
+              // A recycling card can have no draft; Discord rejects "".
+              ...(truncated ? { value: truncated } : {}),
               required: true,
               max_length: MAX_MODAL_VALUE,
             },
@@ -577,18 +587,7 @@ export async function doEditSubmitWork(queueId: string, i: AnyInteraction): Prom
     .set({ draftReply: draft, updatedAt: new Date() })
     .where(eq(emailQueue.id, queueId));
 
-  const cardRow: CardRow = {
-    id: row.id,
-    fromAddr: row.fromAddr,
-    fromName: row.fromName,
-    replyTo: row.replyTo,
-    subject: row.subject,
-    category: row.category,
-    draftReply: draft,
-    bodySnippet: row.bodySnippet,
-    receivedAt: row.receivedAt,
-    routing: row.routingLabel,
-  };
+  const cardRow: CardRow = { ...rowToCardRow(row), draftReply: draft };
 
   // Send the edited reply.
   try {

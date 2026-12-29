@@ -1,9 +1,7 @@
 import type { VercelRequest, VercelResponse } from '../types/vercel.js';
-import { eq } from 'drizzle-orm';
 import { fetchSinceUid, withImap, markSeenBatch } from '../lib/imap.js';
 import { getEnv } from '../lib/env.js';
-import { getDb } from '../lib/db.js';
-import { emailQueue, type AlertStateRow } from '../db/schema.js';
+import type { AlertStateRow, EmailQueueRow } from '../db/schema.js';
 import {
   incrementalPolicy,
   loadSyncState,
@@ -15,7 +13,13 @@ import {
 } from '../lib/poll/runner.js';
 import { readCursor, writeCursor, fetchMailboxStatus, canSkipPoll } from '../lib/poll/cursor.js';
 import { postCard, postPlainMessage } from '../lib/discord/rest.js';
-import { getBrand, tryGetBrand, syncKeyFor } from '../lib/brands/index.js';
+import { getBrand, tryGetBrand, syncKeyFor, DEFAULT_BRAND } from '../lib/brands/index.js';
+import { runRecyclingCards } from '../lib/recycling/cards.js';
+import { retryCards, saveCardId } from '../lib/poll/cardRetry.js';
+import { pollSpamFolder } from '../lib/poll/spam.js';
+import { imapMail } from '../lib/recycling/mailbox.js';
+import { dbStore } from '../lib/recycling/store.js';
+import { isRecyclingInfo } from '../lib/recycling/form.js';
 import { getBrandEnv } from '../lib/brands/env.js';
 import { toJSON, toDiscordLine } from '../lib/logging.js';
 import {
@@ -105,9 +109,10 @@ function authenticate(req: VercelRequest, res: VercelResponse): boolean {
  *      UIDs whose routing decision said markRead and returns them.
  *   5. After the generator exhausts (read-only lock released), call
  *      markSeenBatch on the collected UIDs — one IMAP command per 500 UIDs.
- *   6. Update email_sync_state.last_uid to the highest UID successfully
- *      persisted (NOT processed — a row that failed to insert does NOT
- *      advance the cursor; the next run retries it).
+ *   6. Update email_sync_state.last_uid. It stops below any email that has
+ *      no row, so the next run retries it (lib/poll/runner.ts runBatch).
+ *   6b. Also read form-relay mail in Spam (lib/poll/spam.ts) and retry cards
+ *       that failed to post (lib/poll/cardRetry.ts).
  *   7. Return a RunSummary JSON.
  *
  * Backlog modes (`?mode=backlog-classify|backlog-draft`) are added in
@@ -157,10 +162,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   const cachedCursor = await readCursor(key);
   if (cachedCursor) {
     try {
-      const status = await fetchMailboxStatus(mailbox, {
-        user: brandEnv.emailUser,
-        pass: brandEnv.emailPass,
-      });
+      const status = await fetchMailboxStatus(
+        mailbox,
+        { user: brandEnv.emailUser, pass: brandEnv.emailPass },
+        { afterUid: cachedCursor.spamLastUid ?? 0, since: cutoffDate() },
+      );
       if (canSkipPoll(cachedCursor, status)) {
         console.log(`[poll] ${key} idle (uidNext ${status.uidNext}, cursor ${cachedCursor.lastUid}) — no Neon access`);
         res.status(200).json({ brand: brand.id, status: 'idle', lastUid: cachedCursor.lastUid });
@@ -203,10 +209,25 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       receivedAt: ctx.receivedAt,
       routing: ctx.routing ?? null,
     }, brand);
-    await getDb()
-      .update(emailQueue)
-      .set({ discordMessageId: posted.messageId, updatedAt: new Date() })
-      .where(eq(emailQueue.id, ctx.rowId));
+    await saveCardId(ctx.rowId, posted.messageId);
+  };
+
+  // A card built from its row, for the passes that post after the fact.
+  const postRowCard = async (row: EmailQueueRow): Promise<string> => {
+    const posted = await postCard({
+      id: row.id,
+      fromAddr: row.fromAddr,
+      fromName: row.fromName,
+      replyTo: row.replyTo,
+      subject: row.subject,
+      category: row.category,
+      draftReply: row.draftReply,
+      bodySnippet: row.bodySnippet,
+      receivedAt: row.receivedAt,
+      routing: row.routingLabel,
+      recycling: isRecyclingInfo(row.locationHint) ? row.locationHint : null,
+    }, brand);
+    return posted.messageId;
   };
 
   // 2. Fetch + process. We hold one IMAP connection for the whole batch.
@@ -224,6 +245,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   // already-persisted progress and leave last_uid stuck, forcing every
   // later run to re-walk the same already-handled messages via dedupe.
   let seenUids: number[] = [];
+  // REA-5: only ROI has the recycling form. Assume work is left until the card
+  // step says otherwise, so a failed run is never followed by the idle shortcut.
+  let recyclingWaiting = brand.id === DEFAULT_BRAND.id;
+  let spamLastUid = cachedCursor?.spamLastUid ?? 0;
   let uidValidity: number | null = null;
   try {
     // Poll the OWNING brand's mailbox: same host/port, brand credentials.
@@ -299,6 +324,28 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           recordError(summary, { stage: 'markseen', message: `markSeenBatch failed: ${e.message}` });
         }
       }
+
+      // REA-11: form mail that landed in Spam. It has its own cursor.
+      try {
+        spamLastUid = (await pollSpamFolder(client, brand, summary, cardPoster, cutoffDate())) ?? spamLastUid;
+      } catch (err) {
+        recordError(summary, { stage: 'spam-folder', message: (err as Error).message });
+      }
+
+      // REA-5: post cards for recycling requests, after the fetch lock is gone.
+      if (brand.id === DEFAULT_BRAND.id) {
+        try {
+          const { waiting } = await runRecyclingCards(brand, {
+            store: dbStore,
+            mail: imapMail(client, brand),
+            onError: (stage, message) => recordError(summary, { stage, message }),
+            post: postRowCard,
+          });
+          recyclingWaiting = waiting > 0;
+        } catch (err) {
+          recordError(summary, { stage: 'recycling', message: (err as Error).message });
+        }
+      }
     }, { user: brandEnv.emailUser, pass: brandEnv.emailPass });
   } catch (err) {
     const e = err as Error;
@@ -318,7 +365,20 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     recordError(summary, { stage: 'imap', message: e.message });
   }
 
-  // 3. Advance the cursor ONLY if at least one new UID was persisted, on
+  // REA-11: retry cards that failed to post. Needs no IMAP, so it runs even
+  // when the mailbox could not be reached.
+  let retriesWaiting = true;
+  try {
+    const { waiting } = await retryCards(brand, {
+      post: postRowCard,
+      onError: (stage, message, uid) => recordError(summary, { stage, message, uid }),
+    });
+    retriesWaiting = waiting > 0;
+  } catch (err) {
+    recordError(summary, { stage: 'card-retry', message: (err as Error).message });
+  }
+
+  // 3. Advance the cursor ONLY as far as summary.highestPersistedUid, on
   // EITHER path above (clean completion or mid-batch throw) — see comment
   // above on why summary.highestPersistedUid survives a throw.
   const { highestPersistedUid } = summary;
@@ -366,6 +426,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       lastUid: summary.lastUidAfter,
       uidValidity,
       alertActive,
+      cardsWaiting: recyclingWaiting || retriesWaiting,
+      spamLastUid,
     });
   } else if (alertActive && cachedCursor && !cachedCursor.alertActive) {
     // The run failed before the mailbox opened (e.g. IMAP connect failed),

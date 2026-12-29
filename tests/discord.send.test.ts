@@ -203,3 +203,25 @@ describe('follow-up reply fallback', () => {
     expect(h.postReplyMessage.mock.calls[0]?.[0]).toBe('chan-follow');
   });
 });
+
+describe('recycling form card (REA-5)', () => {
+  it('approve: sends to the visitor, threaded to their request, never to the form relay', async () => {
+    Object.assign(h.row, {
+      brand: 'roi',
+      category: 'recycling_request',
+      fromAddr: 'notify@web3forms.com',
+      replyTo: 'visitor@example.com',
+      subject: 'Recycling request from Kyle, Texas',
+      messageId: '<form-1@example.com>',
+      draftReply: 'Hi Pat,',
+    });
+    await doApproveWork('row-1', approveTap);
+    expect(h.sendReply).toHaveBeenCalledTimes(1);
+    expect(h.sendReply.mock.calls[0]?.[0]).toMatchObject({
+      to: 'visitor@example.com',
+      subject: 'Recycling request from Kyle, Texas',
+      inboundMessageId: '<form-1@example.com>',
+    });
+    expect(h.row.status).toBe('sent');
+  });
+});

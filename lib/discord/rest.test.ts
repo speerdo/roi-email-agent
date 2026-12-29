@@ -177,3 +177,51 @@ describe('buildResolvedCardPayload', () => {
     expect(byName['Original email']).toContain('added to your directory');
   });
 });
+describe('recycling request cards (REA-5)', () => {
+  const info = {
+    kind: 'recycling_form' as const, name: 'Pat', city: 'Kyle', state: 'Texas', zip: '78640',
+    helpType: 'Schedule pickup', devices: ['TVs/Monitors'], message: '', formElapsedMs: '5', readable: true,
+  };
+  const row = (over: Partial<CardRow> = {}) => sampleRow({
+    fromAddr: 'notify@web3forms.com', replyTo: 'pat@example.com', category: 'recycling_request',
+    subject: 'Recycling request from Kyle, Texas', recycling: { ...info, draft: 'matched' }, ...over,
+  });
+  const field = (p: CardPayload, name: string) => p.embeds[0]?.fields.find((f) => f.name.startsWith(name))?.value;
+  const approve = (p: CardPayload) => p.components[0]?.components[0] as { disabled?: boolean; label: string };
+
+  it('shows the request, the state fees and the buttons, addressed to the visitor', () => {
+    const p = payload(buildCardPayload(row()));
+    expect(field(p, 'Reply to')).toBe('pat@example.com (via notify@web3forms.com)');
+    expect(field(p, 'Store fees in Texas')).toContain('Staples: $29.99 each');
+    expect(p.components[0]?.components.map((c) => c.label)).toEqual(['Approve', 'Edit', 'Reject']);
+    expect(approve(p).disabled).toBeUndefined();
+  });
+
+  it('disables Approve and says why when there is no draft', () => {
+    const p = payload(buildCardPayload(row({ draftReply: null, recycling: { ...info, draft: 'missing' } })));
+    expect(approve(p).disabled).toBe(true);
+    expect(field(p, '⚠️')).toContain('Make may have answered on its own');
+  });
+
+  it('keeps untrusted text from pinging or hiding links', () => {
+    const p = buildCardPayload(row({
+      draftReply: 'x ``` [click](http://evil.example) <@1> ```',
+      bodySnippet: '````[a](http://b.example)',
+      subject: 'Recycling request from [x](http://evil.example), Texas',
+    }));
+    const embed = payload(p).embeds[0]!;
+    for (const block of [embed.description!, field(payload(p), 'Request')!]) {
+      expect(block.slice(3, -3)).not.toContain('```');
+    }
+    expect(embed.title).not.toContain('](');
+    expect((p as { allowed_mentions?: unknown }).allowed_mentions).toEqual({ parse: [] });
+  });
+
+  it('stays within Discord’s 6000-character embed limit', () => {
+    const long = 'y '.repeat(4000);
+    const p = payload(buildCardPayload(row({ draftReply: long, bodySnippet: long })));
+    const e = p.embeds[0]!;
+    const total = e.title.length + e.description!.length + e.fields.reduce((n, f) => n + f.name.length + f.value.length, 0);
+    expect(total).toBeLessThanOrEqual(6000);
+  });
+});

@@ -175,6 +175,10 @@ pre-filter config, signature, per-brand env prefix). Per brand:
 - **Sync cursor:** `email_sync_state` is keyed `<brandId>:INBOX`
   (`roi:INBOX`, `downtowndry:INBOX`, `ebikelocal:INBOX`, `yieldtofreedom:INBOX`) so
   mailboxes never share a lastUid.
+  The cursor stops below an email that failed to save; after 3 polls it gets a
+  bare `error` row and an alert. A card that failed to post is retried.
+- **Spam folder:** Web3Forms' own mail in Spam goes through the same filters,
+  under its own `<brandId>:Spam` cursor. Those rows have no `imap_uid`.
 - **First poll of a new brand:** the cursor starts at zero, so every INBOX
   message from the last 60 days is processed, 10 per run, whether or not it was
   already read or answered. Tidy the inbox or move old mail out before adding

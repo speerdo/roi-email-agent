@@ -17,7 +17,7 @@
 // fetch uses), not UNSEEN, so mail read on a phone is still processed.
 
 import { getCache } from '@vercel/functions';
-import { withImap, type ImapAuth } from '../imap.js';
+import { withImap, hasSpamFormMail, type ImapAuth } from '../imap.js';
 
 /**
  * How long a cached cursor is trusted. The entry is rewritten after every
@@ -32,14 +32,21 @@ export interface PollCursor {
   uidValidity: number;
   /** An error alert is open for this brand; a clean run must reach Neon to announce recovery. */
   alertActive: boolean;
+  /** REA-5: a recycling request still owes a card. Its draft lands in Drafts,
+   *  not INBOX, so the next run must not take the idle shortcut. */
+  cardsWaiting?: boolean;
+  /** REA-11: the Spam folder's own cursor, so a form request landing there ends the idle run. */
+  spamLastUid?: number;
 }
 
 export interface MailboxStatus {
   uidNext: number;
   uidValidity: number;
+  /** REA-11: form mail sits in Spam above the Spam cursor. */
+  spamWaiting?: boolean;
 }
 
-const cacheKey = (syncKey: string) => `poll-cursor:${syncKey}`;
+const cacheKey = (syncKey: string) => `poll-cursor:v2:${syncKey}`;
 
 function isCursor(v: unknown): v is PollCursor {
   if (typeof v !== 'object' || v === null) return false;
@@ -78,6 +85,7 @@ export async function writeCursor(syncKey: string, cursor: PollCursor): Promise<
 export async function fetchMailboxStatus(
   mailbox: string,
   auth?: ImapAuth,
+  spam?: { afterUid: number; since: Date },
 ): Promise<MailboxStatus> {
   return withImap(async (client) => {
     const s = await client.status(mailbox, { uidNext: true, uidValidity: true });
@@ -85,7 +93,9 @@ export async function fetchMailboxStatus(
     if (!s || typeof s.uidNext !== 'number' || s.uidValidity === undefined) {
       throw new Error('STATUS reply missing UIDNEXT/UIDVALIDITY');
     }
-    return { uidNext: s.uidNext, uidValidity: Number(s.uidValidity) };
+    const inbox = { uidNext: s.uidNext, uidValidity: Number(s.uidValidity) };
+    if (!spam) return inbox;
+    return { ...inbox, spamWaiting: await hasSpamFormMail(client, spam.afterUid, spam.since) };
   }, auth);
 }
 
@@ -95,7 +105,8 @@ export async function fetchMailboxStatus(
  * exists above the cursor (UIDNEXT is one past the highest UID ever issued).
  */
 export function canSkipPoll(cursor: PollCursor | null, status: MailboxStatus): boolean {
-  if (!cursor || cursor.alertActive) return false;
+  if (!cursor || cursor.alertActive || cursor.cardsWaiting) return false;
   if (cursor.uidValidity !== status.uidValidity) return false;
+  if (status.spamWaiting) return false;
   return status.uidNext - 1 <= cursor.lastUid;
 }

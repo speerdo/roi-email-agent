@@ -97,3 +97,10 @@ describe('recipientDisplay', () => {
     ).toBe('jane@example.com');
   });
 });
+describe('the form relay is never a reply target (REA-5)', () => {
+  it('refuses when a form message has no usable Reply-To', () => {
+    for (const replyTo of [null, 'hello@recycleoldtech.com', 'notify@web3forms.com']) {
+      expect(replyRecipient({ replyTo, fromAddr: 'notify+abc@web3forms.com' })).toBeNull();
+    }
+  });
+});
