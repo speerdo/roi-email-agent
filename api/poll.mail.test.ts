@@ -11,6 +11,8 @@ import { emailQueue } from '../db/schema.js';
 import { formBody } from '../lib/recycling/testForm.js';
 import { resetEnvCache } from '../lib/env.js';
 import { resetPrefilterConfig } from '../lib/mail/prefilter.js';
+import { newRunSummary } from '../lib/logging.js';
+import type { FetchedMessage } from '../lib/imap.js';
 
 interface Mail { uid: number; date: Date; source: string; from: string }
 
@@ -20,8 +22,13 @@ const h = vi.hoisted(() => ({
   cache: new Map<string, unknown>(),
   background: [] as Promise<unknown>[],
   postCard: vi.fn(),
+  classify: vi.fn(),
   markedSeen: [] as Array<{ folder: string; range: unknown }>,
   interaction: undefined as unknown,
+}));
+
+const REPLY = vi.hoisted(() => ({
+  category: 'support', should_reply: true, draft_reply: 'Thanks for writing.', reason: 'test',
 }));
 
 vi.mock('../lib/db.js', () => ({ getDb: () => h.db }));
@@ -33,9 +40,7 @@ vi.mock('@vercel/functions', () => ({
   waitUntil: (p: Promise<unknown>) => void h.background.push(p),
 }));
 vi.mock('../lib/gemini/index.js', () => ({
-  classifyAndDraft: vi.fn(async () => ({
-    category: 'support', should_reply: true, draft_reply: 'Thanks for writing.', reason: 'test',
-  })),
+  classifyAndDraft: h.classify,
   extractListingRequest: vi.fn(),
 }));
 vi.mock('../lib/discord/rest.js', async (orig) => ({
@@ -106,6 +111,7 @@ h.db = db;
 
 const { default: poll } = await import('./poll.js');
 const { default: discord } = await import('./discord.js');
+const { runBatch, incrementalPolicy } = await import('../lib/poll/runner.js');
 
 const START = new Date('2027-01-10T12:00:00Z');
 const minutesLater = (n: number) => vi.setSystemTime(new Date(Date.now() + n * 60_000));
@@ -178,6 +184,8 @@ beforeEach(async () => {
   h.background.length = 0;
   h.markedSeen.length = 0;
   h.postCard.mockReset();
+  h.classify.mockReset();
+  h.classify.mockResolvedValue(REPLY);
   let n = 0;
   h.postCard.mockImplementation(async () => ({ messageId: `card-${++n}`, channelId: 'c' }));
 });
@@ -220,6 +228,71 @@ describe('an email that fails to save', () => {
     expect(bare).toMatchObject({ imapUid: 41, fromAddr: '(unknown)', messageId: 'no-message-id:41' });
     expect(third.errors?.map((e) => e.stage)).toContain('save-gave-up');
     expect(await cursor()).toBe(42);
+  });
+});
+
+describe('the minimal row is written once', () => {
+  /** The normal insert fails; the 'error' row is accepted. */
+  async function refusePending(extra = '') {
+    await db.execute(sql.raw(`
+      create or replace function refuse() returns trigger language plpgsql as $$
+      begin
+        if NEW.status <> 'error' ${extra} then
+          raise exception 'refused';
+        end if;
+        return NEW;
+      end $$`));
+    await db.execute(sql`create or replace trigger refuse before insert on email_queue for each row execute function refuse()`);
+  }
+
+  it('when two polls give up on the same email together', async () => {
+    inbox(mail(41));
+    await refusePending();
+    for (let i = 0; i < 2; i++) {
+      await runPoll();
+      minutesLater(15);
+    }
+    // Hold both polls in classify until each is there, so neither sees the
+    // other's row before trying to write its own.
+    let arrived = 0;
+    let release = () => {};
+    const both = new Promise<void>((resolve) => { release = resolve; });
+    h.classify.mockImplementation(async () => {
+      if (++arrived === 2) release();
+      await both;
+      return REPLY;
+    });
+    await Promise.all([runPoll(), runPoll()]);
+    expect(arrived).toBe(2);
+    expect((await rows()).map((r) => r.imapUid)).toEqual([41]);
+    expect(await cursor()).toBe(41);
+  });
+
+  it('when its id is shortened to fit and an earlier email holds the cursor', async () => {
+    inbox(mail(40), mail(41, { messageId: `<${'x'.repeat(600)}@example.com>` }));
+    // uid 40 is refused whatever we write, so it keeps the cursor back.
+    await refusePending('or NEW.imap_uid = 40');
+    for (let i = 0; i < 5; i++) {
+      await runPoll();
+      minutesLater(15);
+    }
+    expect((await rows()).map((r) => r.imapUid)).toEqual([41]);
+  });
+
+  it('under the fallback id when nothing is left of its own', async () => {
+    await refusePending();
+    const nul: FetchedMessage = {
+      uid: 41, messageId: '\u0000\u0000', fromAddr: 'nul@example.com', fromName: undefined, replyTo: undefined,
+      subject: 's', text: 't', textSnippet: 't', receivedAt: START, inReplyTo: undefined,
+      references: undefined, contentType: undefined, parseError: undefined,
+    };
+    async function* one() {
+      yield nul;
+    }
+    for (let i = 0; i < 3; i++) {
+      await runBatch(one(), {} as never, 'INBOX', incrementalPolicy, newRunSummary('roi:INBOX', 'incremental', 40));
+    }
+    expect((await rows()).map((r) => r.messageId)).toEqual(['no-message-id:41']);
   });
 });
 

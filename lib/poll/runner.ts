@@ -792,11 +792,18 @@ async function rowExists(messageId: string): Promise<boolean> {
 /** Text Postgres will take: no NUL bytes, and short. */
 const storable = (value: string | undefined): string => (value ?? '').replaceAll('\u0000', '').slice(0, 500);
 
+/** The message_id of the minimal row, as Postgres will store it. */
+const minimalRowId = (msg: FetchedMessage, brand: BrandProfile, mailbox: string): string =>
+  storable(messageIdFor(msg, brand, mailbox)) || fallbackMessageId(brand, msg.uid, mailbox);
+
 /**
  * The least we can keep about an email that will not save: first with what
- * identifies it, then with nothing taken from the email at all.
+ * identifies it, then with nothing taken from the email at all. insertRow
+ * returns null for "already there" too, so each miss is checked: an
+ * overlapping poll must not leave a second row.
  */
 async function insertMinimalRow(msg: FetchedMessage, brand: BrandProfile, mailbox: string): Promise<boolean> {
+  const messageId = minimalRowId(msg, brand, mailbox);
   const base = {
     imapUid: mailbox === 'INBOX' ? msg.uid : null,
     bodySnippet: '(could not save this email: read it in webmail)',
@@ -810,19 +817,20 @@ async function insertMinimalRow(msg: FetchedMessage, brand: BrandProfile, mailbo
   };
   const identified = await insertRow({
     ...base,
-    messageId: storable(messageIdFor(msg, brand, mailbox)),
+    messageId,
     fromAddr: storable(msg.fromAddr) || '(unknown)',
     subject: storable(msg.subject),
     receivedAt: msg.receivedAt,
   });
-  if (identified !== null) return true;
+  if (identified !== null || (await rowExists(messageId))) return true;
+  const bareId = fallbackMessageId(brand, msg.uid, mailbox);
   const bare = await insertRow({
     ...base,
-    messageId: fallbackMessageId(brand, msg.uid, mailbox),
+    messageId: bareId,
     fromAddr: '(unknown)',
     receivedAt: new Date(),
   });
-  return bare !== null;
+  return bare !== null || (await rowExists(bareId));
 }
 
 /**
@@ -838,8 +846,9 @@ async function handleUnsaved(
 ): Promise<boolean> {
   const messageId = messageIdFor(msg, brand, mailbox);
   // An insert also fails when the row is already there: an overlapping poll
-  // saved it, or an earlier one wrote its bare row under the fallback id.
+  // saved it, or an earlier one wrote its minimal or bare row.
   if (await rowExists(messageId)) return true;
+  if (await rowExists(minimalRowId(msg, brand, mailbox))) return true;
   if (await rowExists(fallbackMessageId(brand, msg.uid, mailbox))) return true;
 
   const attempts = await countSaveFailure(summary.mailbox, msg.uid, messageId);
